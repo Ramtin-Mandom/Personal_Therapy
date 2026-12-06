@@ -1,0 +1,12 @@
+[project]
+name = "reflection"
+version = "0.1.0"
+description = "Local-first reflection and follow-through desktop app"
+requires-python = ">=3.12"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+markers = [
+    "integration: crosses a component boundary with temporary storage or a fake endpoint",
+]
