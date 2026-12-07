@@ -26,6 +26,11 @@ export default function AppTabs() {
         <NativeTabs.Trigger.Label>Summary</NativeTabs.Trigger.Label>
         <NativeTabs.Trigger.Icon sf="doc.text" md="description" />
       </NativeTabs.Trigger>
+
+      <NativeTabs.Trigger name="pc">
+        <NativeTabs.Trigger.Label>PC</NativeTabs.Trigger.Label>
+        <NativeTabs.Trigger.Icon sf="desktopcomputer" md="computer" />
+      </NativeTabs.Trigger>
     </NativeTabs>
   );
 }

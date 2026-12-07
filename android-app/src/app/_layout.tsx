@@ -3,6 +3,7 @@ import { StatusBar } from 'expo-status-bar';
 
 import { Colors } from '@/constants/theme';
 import { useColorScheme } from '@/hooks/use-color-scheme';
+import { PcProvider } from '@/pc/pc-store';
 import { ReflectionProvider } from '@/state/reflection-store';
 
 export default function RootLayout() {
@@ -24,13 +25,16 @@ export default function RootLayout() {
   return (
     <ThemeProvider value={navTheme}>
       <ReflectionProvider>
+        <PcProvider>
         <Stack screenOptions={{ headerShown: false }}>
           <Stack.Screen name="(tabs)" />
+          <Stack.Screen name="pc/[id]" />
           <Stack.Screen
             name="help"
             options={{ presentation: 'modal', headerShown: true, title: 'Help' }}
           />
         </Stack>
+        </PcProvider>
       </ReflectionProvider>
       <StatusBar style="auto" />
     </ThemeProvider>

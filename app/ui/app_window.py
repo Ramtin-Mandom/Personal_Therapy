@@ -4,6 +4,9 @@ from tkinter import messagebox, ttk
 
 from app import APP_NAME
 from app.paths import asset
+from app.phone_api import PhoneApi
+from app.phone_auth import PhoneAccount
+from app.phone_server import DEFAULT_PORT, Bridge, PhoneServer
 from app.ui.conversation import ConversationPage
 from app.ui.layout import drawer_width, panel_modes
 from app.ui.pages import SettingsPage
@@ -14,9 +17,11 @@ from app.ui.theme import Theme
 from app.ui.widgets import mouse_button_held
 
 PUMP_MS = 50
+PHONE_POLL_MS = 100
 
 
 class AppWindow:
+    phone_host = "0.0.0.0"        # the phone server listens on every network address of this computer
     def __init__(self, root, controller):
         self.root = root
         self.ctl = controller
@@ -44,6 +49,8 @@ class AppWindow:
         self._layout_job = None
         self._page_size = None
         self.page_name = "conversation"
+        self.phone = None              # the phone access server while it runs
+        self._phone_job = None
 
         root.grid_propagate(False)   # the window size is the user's; never let docking changes resize it
         root.columnconfigure(1, weight=1)
@@ -329,6 +336,9 @@ class AppWindow:
 
     def on_event(self, event):
         conv = self.conversation
+        if self.phone is not None:
+            self.phone.api.on_event(event)
+            self.phone.bridge.changed()       # wakes phones waiting for a reply or summary
         if self._on_side_event(event):
             return
         if event.kind == "providers_checked":
@@ -485,6 +495,54 @@ class AppWindow:
         target.focus_set()
         return "break"
 
+    # ================================================================ phone access
+    def phone_account(self):
+        return PhoneAccount(self.ctl.secrets)
+
+    def start_phone_server(self):
+        """Starts the server phones log in to. Raises ValueError without an account, OSError when the port is
+        taken."""
+        if self.phone is not None:
+            return
+        account = self.phone_account()
+        if not account.username():
+            raise ValueError("Create the phone account first.")
+        port = int(self.ctl.pref("phone_port") or DEFAULT_PORT)
+        server = PhoneServer(PhoneApi(self.ctl, before_switch=self.conversation.flush_draft), Bridge(), account,
+                             host=self.phone_host, port=port)
+        server.start()
+        self.phone = server
+        self._phone_poll()
+
+    def stop_phone_server(self):
+        server, self.phone = self.phone, None
+        if self._phone_job is not None:
+            self.root.after_cancel(self._phone_job)
+            self._phone_job = None
+        if server is not None:
+            server.stop()
+
+    def _phone_poll(self):
+        """Runs phone requests on this (the UI) thread while the server is on, then shows what they changed."""
+        self._phone_job = None
+        server = self.phone
+        if server is None:
+            return
+        before = self.ctl.current.id
+        if server.bridge.drain():
+            self.pump()
+            conv = self.conversation
+            if self.ctl.current.id != before:          # the phone moved to another session
+                conv.follow_next()
+                conv._source_turn = None
+                conv.refresh()
+                if self.page_name == "summary":
+                    self.show_page("conversation")
+            else:
+                conv.refresh(keep_input=True)          # new turns, or the session ended or continued
+            self.sessions.refresh()
+        self._phone_job = self.root.after(PHONE_POLL_MS, self._phone_poll)
+
     # ================================================================ closing
     def close(self):
         self.conversation.flush_draft()
@@ -498,5 +556,6 @@ class AppWindow:
             if not messagebox.askyesno("Reply in progress", "A reply is still being prepared. Stop it and "
                                                             "close? Your message stays saved.", parent=self.root):
                 return
+        self.stop_phone_server()
         self.ctl.shutdown()
         self.root.destroy()

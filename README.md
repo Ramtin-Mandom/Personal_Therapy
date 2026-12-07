@@ -113,6 +113,23 @@ If the answer leaves out the message for Dot, your own words that asked for it a
 
 **Check it yourself:** in a chat, send “Send this to Dot: Hello Dot”. The answer appears, and under it a **Message for Dot** card shows the text that was sent and **Sent to Dot**. Choose **Open in Slack** (or open your DM with Dot in Slack Desktop) and confirm that one message from you is there, and nowhere else.
 
+## Phone access
+
+Use your saved sessions from the Reflection phone app (`android-app/`, **PC** tab) while everything stays on this computer. On the phone you see the PC's saved sessions by name. Open one to read it and keep talking, or start a new chat, then **End session**. That runs the same commit as on the PC: the summary, and updates to contexts and goals, which you can undo on the PC. The phone keeps nothing. The login and the chats it fetched are kept in memory only, and are gone when the app closes.
+
+**Setup on the PC:** Settings → **Phone access** → enter a username and a password (at least 8 characters, typed twice) → **Create account** → **Start phone server**. The section shows the address to type into the phone, for example `http://192.168.1.20:8765`. Windows may ask whether to allow Reflection on private networks the first time; allow it. **Stop phone server** logs every phone out, and so does closing the app.
+
+**On the phone:** PC tab → enter that address, the username and the password → **Log in**.
+
+Good to know:
+- Only someone with the password can connect. Five wrong passwords from one address, or 30 in total, block logins for 10 minutes. A login lasts 12 hours, or until you stop the server or change the password.
+- The password is stored as a salted PBKDF2 hash in Windows Credential Manager (`Reflection:phone_account`), never in the database, exports or backups.
+- The connection is plain HTTP, so use it on your own Wi-Fi. From elsewhere, put the PC and the phone on an encrypted private network such as [Tailscale](https://tailscale.com) and use the PC's Tailscale address. Don't forward the port on your router.
+- The phone sees saved sessions only; session-only chats stay on the PC. Phone replies always come from the local model, since remote-assisted sends need the reviewed preview on the PC. Goal-change cards wait on the PC.
+- When the phone talks in a session, the PC window switches to that session, so both show the same chat. One reply is prepared at a time across the PC and the phone.
+
+**Check it yourself:** start the phone server, log in from the phone on the same Wi-Fi, open a session, send a message and wait for the reply. The PC window shows the same turns. Then **End session** on the phone. The summary appears there, and the session shows as saved on the PC with its context updates.
+
 ## Contexts, goals and Achievements
 
 - **Contexts** are short documents about parts of your life, such as Study, Work or Family, in your own words. Pick one or more for a session from **Context (n)** above the composer; they appear as tags you can remove with ✕. A chat works fine with none. Selected contexts are used in local and remote replies. Manage them under **Contexts** in the right panel.
