@@ -17,6 +17,11 @@ export default function AppTabs() {
         <NativeTabs.Trigger.Icon sf="bubble.left.and.bubble.right" md="chat" />
       </NativeTabs.Trigger>
 
+      <NativeTabs.Trigger name="sessions">
+        <NativeTabs.Trigger.Label>Sessions</NativeTabs.Trigger.Label>
+        <NativeTabs.Trigger.Icon sf="list.bullet" md="list" />
+      </NativeTabs.Trigger>
+
       <NativeTabs.Trigger name="goals">
         <NativeTabs.Trigger.Label>Goals</NativeTabs.Trigger.Label>
         <NativeTabs.Trigger.Icon sf="flag" md="flag" />
@@ -27,10 +32,6 @@ export default function AppTabs() {
         <NativeTabs.Trigger.Icon sf="doc.text" md="description" />
       </NativeTabs.Trigger>
 
-      <NativeTabs.Trigger name="pc">
-        <NativeTabs.Trigger.Label>PC</NativeTabs.Trigger.Label>
-        <NativeTabs.Trigger.Icon sf="desktopcomputer" md="computer" />
-      </NativeTabs.Trigger>
     </NativeTabs>
   );
 }

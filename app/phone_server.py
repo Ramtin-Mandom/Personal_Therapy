@@ -14,8 +14,11 @@ Routes (JSON in and out):
   GET  /api/sessions                               -> {sessions: [...]}
   GET  /api/sessions/<id>?since=<version>&wait=<s> -> session view + version (waits for a change when since is
                                                       the current version)
-  POST /api/sessions/<id|new>/messages {text, feeling?, depth?}
-  POST /api/sessions/<id>/stop | /end | /continue
+  POST /api/sessions/<id|new>/messages {text, feeling?, depth?, context_ids?}
+  POST /api/sessions/<id>/options {feeling?, depth?, context_ids?}
+  POST /api/sessions/<id>/stop | /end | /continue | /undo
+  GET  /api/planning                               -> {contexts, goals}
+  POST /api/milestones/<id> {met}                  -> the goal's progress
 """
 import json
 import queue
@@ -33,7 +36,8 @@ DEFAULT_PORT = 8765
 MAX_BODY = 64 * 1024
 MAX_WAIT = 25
 CALL_TIMEOUT = 30
-SESSION_PATH = re.compile(r"^/api/sessions/([A-Za-z0-9_-]{1,64})(?:/(messages|stop|end|continue))?$")
+SESSION_PATH = re.compile(r"^/api/sessions/([A-Za-z0-9_-]{1,64})(?:/(messages|options|stop|end|continue|undo))?$")
+MILESTONE_PATH = re.compile(r"^/api/milestones/([A-Za-z0-9_-]{1,64})$")
 
 
 class Unavailable(RuntimeError):
@@ -266,6 +270,11 @@ class _Handler(BaseHTTPRequestHandler):
             return self._reply(200, {})
         if path == "/api/sessions" and method == "GET":
             return self._reply(200, {"sessions": self._call(app.api.list_sessions, changes=False)})
+        if path == "/api/planning" and method == "GET":
+            return self._reply(200, self._call(app.api.planning, changes=False))
+        m = MILESTONE_PATH.match(path)
+        if m and method == "POST":
+            return self._reply(200, self._call(lambda: app.api.set_milestone(m.group(1), body.get("met"))))
         m = SESSION_PATH.match(path)
         if not m:
             raise _HttpError(404, "Not found.")
@@ -276,7 +285,13 @@ class _Handler(BaseHTTPRequestHandler):
             raise _HttpError(405, "Not allowed.")
         if action == "messages":
             result = self._call(lambda: app.api.send(None if sid == "new" else sid, body.get("text"),
-                                                     body.get("feeling"), body.get("depth")))
+                                                     body.get("feeling"), body.get("depth"),
+                                                     body.get("context_ids")))
+        elif action == "options":
+            result = self._call(lambda: app.api.set_options(sid, body.get("feeling"), body.get("depth"),
+                                                            body.get("context_ids")))
+        elif action == "undo":
+            result = self._call(lambda: app.api.undo(sid))
         elif action == "stop":
             result = self._call(lambda: app.api.stop(sid))
         elif action == "end":

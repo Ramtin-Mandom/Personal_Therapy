@@ -1,6 +1,6 @@
 {
   "expo": {
-    "name": "Reflection Sample",
+    "name": "Reflection",
     "slug": "reflection-android-sample",
     "version": "1.0.0",
     "orientation": "portrait",
@@ -31,6 +31,14 @@
           "dark": {
             "backgroundColor": "#102426",
             "image": "./assets/images/reflection-icon.png"
+          }
+        }
+      ],
+      [
+        "expo-build-properties",
+        {
+          "android": {
+            "usesCleartextTraffic": true
           }
         }
       ]

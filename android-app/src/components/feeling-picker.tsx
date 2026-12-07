@@ -3,7 +3,7 @@ import { ScrollView, StyleSheet } from 'react-native';
 
 import { Chip } from '@/components/chip';
 import { Spacing } from '@/constants/theme';
-import { FEELINGS, type Feeling } from '@/data/sample';
+import { FEELINGS, type Feeling } from '@/data/settings';
 import { useColorScheme } from '@/hooks/use-color-scheme';
 
 // Icons from the repository's logos/emotions kit, light and dark variants.

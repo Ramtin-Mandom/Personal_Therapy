@@ -385,3 +385,76 @@ def test_stopping_with_an_open_keep_alive_connection_is_quick_and_refuses_it(wor
         status = None
     assert status in (None, 503)
     conn.close()
+
+
+# ---------------------------------------------------------------- options, goals and undo from the phone
+
+def test_planning_lists_contexts_and_active_goals_and_ticks_milestones(world):
+    phone, ctl, _, _ = world
+    study = phone.on_ui(lambda: ctl.create_context("Study", "Second year."))
+    gid = phone.on_ui(lambda: ctl.add_goal("Practice twice a week", [study], outcome="Ready for the exam",
+                                           milestones=[{"title": "Open the practice sheet"},
+                                                       {"title": "Book the exam"}]))
+    done = phone.on_ui(lambda: ctl.add_goal("Old goal", [study], milestones=[{"title": "Done"}]))
+    phone.on_ui(lambda: (ctl.set_milestone_status(ctl.milestones(done)[0]["id"], "met"), ctl.complete_goal(done)))
+    phone.login()
+    status, body, _ = phone.call("GET", "/api/planning")
+    assert status == 200
+    assert [(c["name"], c["body"]) for c in body["contexts"]] == [("Study", "Second year.")]
+    assert [g["title"] for g in body["goals"]] == ["Practice twice a week"]      # achievements left out
+    goal = body["goals"][0]
+    assert goal["outcome"] == "Ready for the exam" and goal["context_ids"] == [study]
+    assert [m["met"] for m in goal["milestones"]] == [False, False] and goal["progress"]["total"] == 2
+    first = goal["milestones"][0]["id"]
+    status, progress, _ = phone.call("POST", f"/api/milestones/{first}", {"met": True})
+    assert status == 200 and progress["met"] == 1 and progress["all_met"] is False
+    assert phone.on_ui(lambda: ctl.goal_progress(gid))["met"] == 1
+    assert phone.call("POST", f"/api/milestones/{first}", {"met": "yes"})[0] == 400
+    assert phone.call("POST", "/api/milestones/no-such-id", {"met": True})[0] == 404
+    assert phone.call("POST", f"/api/milestones/{first}", {"met": False})[1]["met"] == 0
+
+
+def test_options_and_contexts_for_new_and_open_sessions(world):
+    phone, ctl, _, _ = world
+    study = phone.on_ui(lambda: ctl.create_context("Study", "Second year."))
+    health = phone.on_ui(lambda: ctl.create_context("Health", ""))
+    phone.login()
+    status, body, _ = phone.call("POST", "/api/sessions/new/messages",
+                                 {"text": "Hi", "feeling": "tired", "context_ids": [study]})
+    assert status == 200
+    sid = body["session_id"]
+    view = phone.wait_for(sid, lambda v: not v["busy"] and len(v["turns"]) == 2)
+    assert view["session"]["context_ids"] == [study]
+    status, _, _ = phone.call("POST", f"/api/sessions/{sid}/options",
+                              {"depth": "deep", "feeling": "ready", "context_ids": [health]})
+    assert status == 200
+    view = phone.call("GET", f"/api/sessions/{sid}")[1]
+    assert view["session"]["depth"] == "deep" and view["session"]["feeling"] == "ready"
+    assert view["session"]["context_ids"] == [health]
+    assert phone.call("POST", f"/api/sessions/{sid}/options", {"context_ids": ["gone"]})[0] == 400
+    assert phone.call("POST", f"/api/sessions/{sid}/options", {"context_ids": "Study"})[0] == 400
+    assert phone.call("POST", f"/api/sessions/{sid}/options", {"depth": "bottomless"})[0] == 400
+    assert phone.call("POST", "/api/sessions/new/messages",
+                      {"text": "Hi", "feeling": "tired", "context_ids": ["gone"]})[0] == 400
+
+
+def test_undo_from_the_phone_restores_contexts(world):
+    phone, ctl, runner, _ = world
+    study = phone.on_ui(lambda: ctl.create_context("Study", "Second year."))
+    phone.login()
+    sid = phone.call("POST", "/api/sessions/new/messages",
+                     {"text": "I did one question.", "feeling": "ready", "context_ids": [study]})[1]["session_id"]
+    phone.wait_for(sid, lambda v: not v["busy"] and len(v["turns"]) == 2)
+    assert phone.call("POST", f"/api/sessions/{sid}/undo", {})[0] == 400        # nothing committed yet
+    runner.replies = [json.dumps({"summary": "One question.",
+                                  "contexts": [{"context": "C1", "text": "One question works."}], "goals": []})]
+    phone.call("POST", f"/api/sessions/{sid}/end", {})
+    view = phone.wait_for(sid, lambda v: v["session"]["state"] == "reviewed")
+    assert view["commit"]["contexts"] == ["Study"] and view["commit"]["undone"] is False
+    assert phone.on_ui(lambda: ctl.context(study))["body"] != "Second year."
+    status, body, _ = phone.call("POST", f"/api/sessions/{sid}/undo", {})
+    assert status == 200 and body["restored"] == ["Study"]
+    assert phone.on_ui(lambda: ctl.context(study))["body"] == "Second year."
+    view = phone.call("GET", f"/api/sessions/{sid}")[1]
+    assert view["commit"]["undone"] is True and view["commit"]["summary"] == "One question."
+    assert phone.call("POST", f"/api/sessions/{sid}/undo", {})[0] == 400        # only once

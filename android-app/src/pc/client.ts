@@ -27,6 +27,7 @@ export type PcSessionView = {
     depth: string;
     approach: string;
     updated_utc: string;
+    context_ids: string[];
   };
   turns: PcTurn[];
   busy: boolean;
@@ -43,6 +44,24 @@ export type PcSessionView = {
 };
 
 export type PcConnection = { base: string; username: string; token: string };
+
+export type PcContext = { id: string; name: string; body: string; updated_utc: string };
+
+export type PcProgress = { met: number; total: number; all_met: boolean; label: string };
+
+export type PcGoal = {
+  id: string;
+  title: string;
+  outcome: string;
+  status: 'active' | 'paused';
+  pinned: boolean;
+  context_ids: string[];
+  milestones: { id: string; title: string; criteria: string; met: boolean }[];
+  notes: { id: string; kind: 'note' | 'progress' | 'setback'; note: string; date: string }[];
+  progress: PcProgress;
+};
+
+export type PcPlanning = { contexts: PcContext[]; goals: PcGoal[] };
 
 export class PcError extends Error {
   constructor(
@@ -139,20 +158,32 @@ export function getSession(
   );
 }
 
+export type PcOptions = { feeling?: string; depth?: string; context_ids?: string[] };
+
 export function sendMessage(
   c: PcConnection,
   id: string | null,
   text: string,
-  feeling?: string,
-  depth?: string,
+  options: PcOptions = {},
 ): Promise<{ session_id: string; turn_id: string; danger: boolean }> {
   return request(c.base, 'POST', `/api/sessions/${id ? encodeURIComponent(id) : 'new'}/messages`, c.token, {
     text,
-    ...(feeling ? { feeling } : {}),
-    ...(depth ? { depth } : {}),
+    ...options,
   });
 }
 
-export function sessionAction(c: PcConnection, id: string, action: 'stop' | 'end' | 'continue') {
+export function setOptions(c: PcConnection, id: string, options: PcOptions) {
+  return request<object>(c.base, 'POST', `/api/sessions/${encodeURIComponent(id)}/options`, c.token, options);
+}
+
+export function sessionAction(c: PcConnection, id: string, action: 'stop' | 'end' | 'continue' | 'undo') {
   return request<object>(c.base, 'POST', `/api/sessions/${encodeURIComponent(id)}/${action}`, c.token, {});
+}
+
+export function getPlanning(c: PcConnection): Promise<PcPlanning> {
+  return request<PcPlanning>(c.base, 'GET', '/api/planning', c.token);
+}
+
+export function setMilestone(c: PcConnection, id: string, met: boolean): Promise<PcProgress> {
+  return request<PcProgress>(c.base, 'POST', `/api/milestones/${encodeURIComponent(id)}`, c.token, { met });
 }

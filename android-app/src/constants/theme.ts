@@ -1,5 +1,5 @@
 /**
- * Reflection colors from `UI design.md` (Appearance and input), so the phone sample
+ * Reflection colors from `UI design.md` (Appearance and input), so the phone app
  * matches the desktop app in light and dark mode.
  */
 

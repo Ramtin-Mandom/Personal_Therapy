@@ -2,8 +2,9 @@
 
 Every method runs on the UI thread (the HTTP server hands requests over through `phone_server.Bridge`), so the
 controller stays the only owner of the database and its state. The phone sees saved sessions only:
-session-only chats stay on the PC. It can read a session's transcript, talk in it, stop a reply, End session
-(the same commit to contexts and goals as on the PC, undoable there) and continue a finished session.
+session-only chats stay on the PC. It can read a session's transcript, talk in it, change its feeling, depth and
+contexts, stop a reply, End session (the same commit to contexts and goals as on the PC), undo that commit's
+changes and continue a finished session. It can read contexts and active goals and tick milestones.
 
 The phone and the PC window are one user's two views of the same chat: when the phone talks in a session,
 the PC switches to it. Replies from the phone always come from the local model; remote-assisted sends need
@@ -12,7 +13,9 @@ the reviewed preview on the PC.
 Errors: ValueError is a bad request, KeyError an unknown session, RuntimeError a conflict (something is
 already in progress).
 """
-from app import session_commit
+import json
+
+from app import goals_repo, session_commit
 from app import sessions_repo as srepo
 from app.domain import Depth, Feeling
 
@@ -68,7 +71,8 @@ class PhoneApi:
                       "notes": len(rec.get("notes", [])), "milestones": len(rec.get("milestones", [])),
                       "undone": bool(c["undone_utc"])}
         return {"session": {"id": s["id"], "title": s["title"], "state": s["state"], "feeling": s["feeling"],
-                            "depth": s["depth"], "approach": s["approach"], "updated_utc": s["updated_utc"]},
+                            "depth": s["depth"], "approach": s["approach"], "updated_utc": s["updated_utc"],
+                            "context_ids": json.loads(s.get("context_ids") or "[]")},
                 "turns": turns, "busy": self._busy(sid), "review": review, "commit": commit}
 
     # ------------------------------------------------------------------ acting
@@ -92,17 +96,40 @@ class PhoneApi:
         else:
             ctl.open_session(sid)
 
-    def send(self, sid, text, feeling=None, depth=None):
+    @staticmethod
+    def _settings(feeling, depth):
+        try:
+            return (Feeling(feeling) if feeling is not None else None,
+                    Depth(depth) if depth is not None else None)
+        except ValueError:
+            raise ValueError("Unknown feeling or depth.") from None
+
+    def _context_ids(self, context_ids):
+        if context_ids is None:
+            return None
+        if not isinstance(context_ids, list) or not all(isinstance(c, str) for c in context_ids):
+            raise ValueError("Contexts must be a list of IDs.")
+        known = {c["id"] for c in self.ctl.contexts()}
+        if any(c not in known for c in context_ids):
+            raise ValueError("One of those contexts no longer exists.")
+        return list(dict.fromkeys(context_ids))
+
+    def _apply_contexts(self, wanted):
+        ctl = self.ctl
+        for cid in list(ctl.current.context_ids):
+            if cid not in wanted:
+                ctl.unselect_context(cid)
+        for cid in wanted:
+            ctl.select_context(cid)
+
+    def send(self, sid, text, feeling=None, depth=None, context_ids=None):
         if not isinstance(text, str) or not text.strip():
             raise ValueError("Write a message first.")
         text = text.strip()
         if len(text) > MAX_MESSAGE:
             raise ValueError(f"Messages can be up to {MAX_MESSAGE} characters.")
-        try:
-            feeling = Feeling(feeling) if feeling is not None else None
-            depth = Depth(depth) if depth is not None else None
-        except ValueError:
-            raise ValueError("Unknown feeling or depth.") from None
+        feeling, depth = self._settings(feeling, depth)
+        context_ids = self._context_ids(context_ids)
         if sid is not None:
             s = self._saved(sid)
             if s["state"] in ("ended", "reviewed"):
@@ -114,6 +141,8 @@ class PhoneApi:
         ctl = self.ctl
         if feeling or depth:
             ctl.set_settings(feeling=feeling, depth=depth)
+        if context_ids is not None:
+            self._apply_contexts(context_ids)
         result = ctl.send(text)
         return {"session_id": ctl.current.id, "turn_id": result["turn_id"], "danger": result["danger"]}
 
@@ -139,6 +168,56 @@ class PhoneApi:
             self._make_current(sid)
             self.ctl.end_session()
         return {}
+
+    def set_options(self, sid, feeling=None, depth=None, context_ids=None):
+        """Session options for an open session; they apply from the next message."""
+        s = self._saved(sid)
+        if s["state"] in ("ended", "reviewed"):
+            raise ValueError("This session has ended. Continue it to change its options.")
+        feeling, depth = self._settings(feeling, depth)
+        context_ids = self._context_ids(context_ids)
+        if self.ctl.current.id != sid:
+            self._idle()
+            self._make_current(sid)
+        if feeling or depth:
+            self.ctl.set_settings(feeling=feeling, depth=depth)
+        if context_ids is not None:
+            self._apply_contexts(context_ids)
+        return {}
+
+    def undo(self, sid):
+        """Reverses the latest commit's changes to contexts and goals; the summary stays."""
+        self._saved(sid)
+        out = self.ctl.undo_commit(sid)
+        return {"restored": out["restored"], "kept": out["kept"], "notes": out["notes"],
+                "milestones": out["milestones"]}
+
+    # ------------------------------------------------------------------ contexts and goals
+    def planning(self):
+        ctl = self.ctl
+        contexts = [{"id": c["id"], "name": c["name"], "body": c["body"], "updated_utc": c["updated_utc"]}
+                    for c in ctl.contexts()]
+        goals = []
+        for d in ctl.goal_details(ctl.goals(include_closed=False)):
+            g = d["goal"]
+            goals.append({
+                "id": g["id"], "title": g["text"], "outcome": g["outcome"], "status": g["status"],
+                "pinned": bool(g["pinned"]), "context_ids": goals_repo.goal_context_ids(ctl.store, g["id"]),
+                "milestones": [{"id": m["id"], "title": m["title"], "criteria": m["criteria"],
+                                "met": m["status"] == "met"} for m in d["milestones"]],
+                "notes": [{"id": n["id"], "kind": n["kind"], "note": n["note"], "date": n["entry_date"]}
+                          for n in d["notes"]],
+                "progress": {k: d["summary"][k] for k in ("met", "total", "all_met", "label")}})
+        return {"contexts": contexts, "goals": goals}
+
+    def set_milestone(self, milestone_id, met):
+        if not isinstance(met, bool):
+            raise ValueError("Say whether the milestone is met.")
+        m = goals_repo.get_milestone(self.ctl.store, milestone_id) if isinstance(milestone_id, str) else None
+        if m is None:
+            raise KeyError(milestone_id)
+        summary = self.ctl.set_milestone_status(milestone_id, "met" if met else "open")
+        return {k: summary[k] for k in ("met", "total", "all_met", "label")}
 
     def continue_session(self, sid):
         s = self._saved(sid)

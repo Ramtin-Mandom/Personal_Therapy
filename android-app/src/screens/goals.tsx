@@ -1,34 +1,66 @@
-import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { useFocusEffect } from 'expo-router';
+import { useCallback, useState } from 'react';
+import { Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { MaxContentWidth, MinTarget, Radius, Spacing } from '@/constants/theme';
 import { useTheme } from '@/hooks/use-theme';
 import { useReflection } from '@/state/reflection-store';
 
+/** Active goals and contexts from the PC. Ticking a milestone saves it on the PC. */
 export function Goals() {
   const theme = useTheme();
-  const { state, dispatch } = useReflection();
-  const contextName = (id: string) => state.contexts.find((c) => c.id === id)?.name ?? id;
+  const { planning, refreshPlanning, toggleMilestone, error } = useReflection();
+  const [refreshing, setRefreshing] = useState(false);
+  const contexts = planning?.contexts ?? [];
+  const goals = planning?.goals ?? [];
+  const contextName = (id: string) => contexts.find((c) => c.id === id)?.name ?? '';
+
+  const refresh = useCallback(async () => {
+    setRefreshing(true);
+    await refreshPlanning();
+    setRefreshing(false);
+  }, [refreshPlanning]);
+
+  useFocusEffect(
+    useCallback(() => {
+      void refreshPlanning();
+    }, [refreshPlanning]),
+  );
 
   return (
     <SafeAreaView edges={['top']} style={[styles.screen, { backgroundColor: theme.background }]}>
-      <ScrollView contentContainerStyle={styles.content}>
+      <ScrollView
+        contentContainerStyle={styles.content}
+        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={refresh} />}>
         <Text style={[styles.title, { color: theme.text }]}>Goals</Text>
         <Text style={[styles.meta, { color: theme.textSecondary }]}>
-          Sample goals. Tap a milestone to mark it met.
+          From your PC. Tap a milestone to mark it met; edit goals and contexts in Reflection on the PC.
         </Text>
+        {error ? <Text style={[styles.meta, { color: theme.text }]}>{error}</Text> : null}
+        {!planning ? (
+          <Text style={[styles.meta, { color: theme.textSecondary }]}>Loading from your PC…</Text>
+        ) : null}
+        {planning && goals.length === 0 ? (
+          <Text style={[styles.body, { color: theme.textSecondary }]}>No active goals.</Text>
+        ) : null}
 
-        {state.goals.map((goal) => {
+        {goals.map((goal) => {
           const met = goal.milestones.filter((m) => m.met).length;
           const total = goal.milestones.length;
+          const latest = goal.notes[0];
           return (
-            <View
-              key={goal.id}
-              style={[styles.card, { backgroundColor: theme.backgroundElement }]}>
-              <Text style={[styles.goalTitle, { color: theme.text }]}>{goal.title}</Text>
-              <Text style={[styles.body, { color: theme.textSecondary }]}>{goal.outcome}</Text>
+            <View key={goal.id} style={[styles.card, { backgroundColor: theme.backgroundElement }]}>
+              <Text style={[styles.goalTitle, { color: theme.text }]}>
+                {goal.title}
+                {goal.status === 'paused' ? ' (paused)' : ''}
+              </Text>
+              {goal.outcome ? (
+                <Text style={[styles.body, { color: theme.textSecondary }]}>{goal.outcome}</Text>
+              ) : null}
               <Text style={[styles.progress, { color: theme.accent }]}>
-                {met} of {total} milestones met{met === total ? ' · ready to complete' : ''}
+                {total ? `${met} of ${total} milestones met` : 'No milestones yet'}
+                {total && met === total ? ' · complete it on the PC' : ''}
               </Text>
 
               <View style={styles.milestones}>
@@ -37,13 +69,8 @@ export function Goals() {
                     key={milestone.id}
                     accessibilityRole="checkbox"
                     accessibilityState={{ checked: milestone.met }}
-                    onPress={() =>
-                      dispatch({
-                        type: 'toggleMilestone',
-                        goalId: goal.id,
-                        milestoneId: milestone.id,
-                      })
-                    }
+                    accessibilityHint={milestone.criteria || undefined}
+                    onPress={() => toggleMilestone(milestone.id, !milestone.met)}
                     style={({ pressed }) => [styles.milestone, pressed && { opacity: 0.7 }]}>
                     <View
                       style={[
@@ -64,30 +91,38 @@ export function Goals() {
                 ))}
               </View>
 
-              {goal.notes.length > 0 ? (
+              {latest ? (
                 <Text style={[styles.meta, { color: theme.textSecondary }]}>
-                  Recent progress: {goal.notes[goal.notes.length - 1]}
+                  Latest {latest.kind === 'setback' ? 'setback' : 'note'} ({latest.date}): {latest.note}
                 </Text>
               ) : null}
-              <Text style={[styles.meta, { color: theme.textSecondary }]}>
-                Contexts: {goal.contextIds.map(contextName).join(', ')}
-              </Text>
+              {goal.context_ids.length ? (
+                <Text style={[styles.meta, { color: theme.textSecondary }]}>
+                  Contexts: {goal.context_ids.map(contextName).filter(Boolean).join(', ')}
+                </Text>
+              ) : null}
             </View>
           );
         })}
 
         <Text style={[styles.section, { color: theme.text }]}>Contexts</Text>
-        {state.contexts.map((context) => (
+        {planning && contexts.length === 0 ? (
+          <Text style={[styles.meta, { color: theme.textSecondary }]}>No contexts yet.</Text>
+        ) : null}
+        {contexts.map((context) => (
           <View key={context.id} style={[styles.card, { borderColor: theme.border, borderWidth: 1 }]}>
             <Text style={[styles.goalTitle, { color: theme.text }]}>{context.name}</Text>
-            {context.entries.length === 0 ? (
-              <Text style={[styles.meta, { color: theme.textSecondary }]}>No entries yet.</Text>
+            {context.body.trim() ? (
+              context.body
+                .trim()
+                .split(/\n\s*\n/)
+                .map((entry, i) => (
+                  <Text key={i} style={[styles.body, { color: theme.text }]}>
+                    {entry}
+                  </Text>
+                ))
             ) : (
-              context.entries.map((entry, i) => (
-                <Text key={i} style={[styles.body, { color: theme.text }]}>
-                  {entry}
-                </Text>
-              ))
+              <Text style={[styles.meta, { color: theme.textSecondary }]}>Nothing written yet.</Text>
             )}
           </View>
         ))}

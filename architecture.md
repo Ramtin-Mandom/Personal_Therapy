@@ -65,11 +65,13 @@ The server threads never touch the controller. Each request is handed to the UI 
 - listing saved sessions;
 - reading a session;
 - sending a message (switching the PC to that session first and saving its composer draft);
-- Stop, End session, and continuing a finished session.
+- changing a session's feeling, depth and contexts;
+- Stop, End session, Undo of the commit's changes, and continuing a finished session;
+- reading contexts and active goals (`GET /api/planning`), and ticking milestones.
 
 Controller events and changing calls bump a version counter. `GET /api/sessions/<id>?since=<version>&wait=<s>` holds the request until the version changes, for up to 25 s, so the phone learns about a reply or a finished commit without polling. Session-only chats aren't exposed, phone sends are always local, and nothing about requests is logged. The transport is plain HTTP: the boundary is the home network or an encrypted overlay such as Tailscale.
 
-The phone side is `android-app/src/pc/` and the PC tab. It holds the connection and fetched sessions in memory only.
+The phone side is `android-app/src/pc/client.ts` (requests) and `src/state/reflection-store.tsx` (the login, the session on Talk followed by long polling, and the fetched goals, in memory only). Every tab works on the PC's data; the app opens on the login screen.
 
 ### Dictation
 

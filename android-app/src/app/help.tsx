@@ -22,8 +22,8 @@ export default function HelpScreen() {
         ))}
       </View>
       <Text style={[styles.meta, { color: theme.textSecondary }]}>
-        This sample app is not a therapist or a medical service. Its replies are pre-written, and it
-        never contacts anyone or sends anything off this phone.
+        Reflection is not a therapist or a medical service. Replies come from the model on your PC, and
+        the app never contacts anyone for you.
       </Text>
       <Button label="Back to conversation" variant="primary" onPress={() => router.back()} />
     </ScrollView>
