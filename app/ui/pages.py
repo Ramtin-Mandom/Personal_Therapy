@@ -26,6 +26,7 @@ class SettingsPage:
         self.scroll = ScrollPage(self.frame, t, max_width=t.s(760))
         self.scroll.outer.pack(fill="both", expand=True)
         self.body = self.scroll.body
+        self.dot_message = ""          # the last Send to Dot setup problem, shown under the form
 
     def _section(self, title, icon=None):
         t = self.theme
@@ -65,8 +66,11 @@ class SettingsPage:
         box = self._section("Privacy & storage", "privacy")
         WrapLabel(box, text="Network policy: Local only by default. Local replies come from the model runner on "
                             "this computer (127.0.0.1). Only when you switch a session to Remote-assisted does a "
-                            "redacted copy that you review go to the provider chosen under Providers. Saved chats, "
-                            "contexts, goals and approved memory are stored in your private app folder: "
+                            "request that you review go to the provider chosen under Providers, with your words as "
+                            "you wrote them. When you ask for something to be passed to Dot and Send to Dot is set "
+                            "up, that one message goes to your Slack DM with Dot. "
+                            "Dictation stays on this computer. Saved chats, contexts and goals are stored in your "
+                            "private app folder: "
                             f"{ctl.data_dir}. Device encryption (BitLocker) is recommended.",
                   style="Muted.TLabel").pack(fill="x")
         storage = tk.StringVar(value=ctl.pref("storage_default"))
@@ -89,11 +93,12 @@ class SettingsPage:
             fill="x", pady=(t.s(8), 0))
 
         mems = ctl.memories()
-        ttk.Label(box, text=f"Approved memory ({len(mems)})", style="Heading.TLabel").pack(anchor="w",
-                                                                                         pady=(t.s(12), 0))
-        if not mems:
-            WrapLabel(box, text="Nothing yet. Items you approve in a session review appear here.",
-                      style="Muted.TLabel").pack(fill="x")
+        if mems:
+            ttk.Label(box, text=f"Memory from earlier versions ({len(mems)})", style="Heading.TLabel").pack(
+                anchor="w", pady=(t.s(12), 0))
+            WrapLabel(box, text="Items approved in the old item-by-item review. They're no longer used in "
+                                "replies, where only your contexts and goals count. Delete them here, or keep "
+                                "them in your exports.", style="Muted.TLabel").pack(fill="x")
         for m in mems:
             row = t.frame(box)
             row.pack(fill="x", pady=(t.s(4), 0))
@@ -117,9 +122,13 @@ class SettingsPage:
         pick.bind("<<ComboboxSelected>>", lambda e: self.app.set_model(pick.get()))
         ttk.Label(row, text=status, style="Muted.TLabel").pack(side="left", padx=(t.s(8), 0))
         ttk.Button(row, text="Check again", style="Link.TButton", command=self.app.check_model).pack(side="left")
-        WrapLabel(box, text="Local replies and redaction use Ollama on this computer. Model downloads are a "
+        WrapLabel(box, text="Local replies and routing (what a message needs: an answer, a message for Dot, a "
+                            "change to goals) use Ollama on this computer. Model downloads are a "
                             "separate step you do in Ollama.", style="Muted.TLabel").pack(fill="x", pady=(t.s(6), 0))
         self._remote_section(box)
+
+        self._dictation_section()
+        self._dot_section()
 
         box = self._section("Schedule Maxing", "schedule-connection")
         WrapLabel(box, text="Disconnected. Read-only scheduling context will be offered after the connection "
@@ -193,6 +202,147 @@ class SettingsPage:
             WrapLabel(box, text=chosen.session_only_note, style="Muted.TLabel").pack(fill="x", pady=(t.s(4), 0))
         ttk.Button(box, text="Check providers again", style="Link.TButton", command=self.app.check_providers).pack(
             anchor="w")
+
+    def _dictation_section(self):
+        t, ctl = self.theme, self.ctl
+        box = self._section("Dictation")
+        WrapLabel(box, style="Muted.TLabel", text=(
+            "Click Dictate next to the message box, speak, then click Stop. The words are added to your draft at "
+            "the cursor; nothing is sent until you press Send. Speech is recognised on this computer, audio stays "
+            "in memory and is discarded right after, and nothing is logged.")).pack(fill="x")
+        row = t.frame(box)
+        row.pack(fill="x", pady=(t.s(8), 0))
+        ttk.Label(row, text="Microphone").pack(side="left")
+        names = ctl.mic_devices()
+        choice = ctl.mic_choice()
+        values = ["System default"] + names + ([choice] if choice and choice not in names else [])
+        pick = ttk.Combobox(row, values=values, state="readonly", width=40, font=t.fonts["label"])
+        pick.set(choice or "System default")
+        pick.pack(side="left", padx=(t.s(8), 0))
+
+        def chosen(_e):
+            value = pick.get()
+            ctl.set_mic("" if value == "System default" else value)
+            self.app.announce(f"Microphone: {value}")
+            self.refresh()
+
+        pick.bind("<<ComboboxSelected>>", chosen)
+        ttk.Button(row, text="Refresh list", style="Link.TButton", command=self.refresh).pack(side="left",
+                                                                                             padx=(t.s(8), 0))
+        problem = ctl.mic_problem()
+        if problem:
+            WrapLabel(box, text=problem, style="TLabel").pack(fill="x", pady=(t.s(4), 0))
+        st = ctl.speech_status()
+        row = t.frame(box)
+        row.pack(fill="x", pady=(t.s(8), 0))
+        if not st["engine"]:
+            text = "The speech recognizer isn't included in this copy of the app, so dictation is unavailable."
+        elif st["installed"]:
+            text = f"Speech model: Whisper {st['model']}, installed. Works offline."
+        elif ctl.speech_install is not None:
+            text = f"Downloading the Whisper {st['model']} speech model (about {st['size_mb']} MB)…"
+        else:
+            text = (f"Speech model: not installed. Dictation needs a one-time download of the Whisper {st['model']} "
+                    f"model, about {st['size_mb']} MB, from Hugging Face. After that it works offline.")
+        WrapLabel(row, text=text, style="Muted.TLabel").pack(side="left", fill="x", expand=True)
+        if st["engine"] and not st["installed"] and ctl.speech_install is None:
+            ttk.Button(box, text=f"Download speech model ({st['size_mb']} MB)", command=self._install_speech).pack(
+                anchor="w", pady=(t.s(6), 0))
+        row = t.frame(box)
+        row.pack(fill="x", pady=(t.s(8), 0))
+        ttk.Label(row, text="Run on").pack(side="left")
+        device = tk.StringVar(value=ctl.pref("dictation_device") or "cpu")
+        for value, label in (("cpu", "CPU (recommended while the local chat model uses the GPU)"),
+                             ("cuda", "GPU (needs NVIDIA CUDA libraries)")):
+            ttk.Radiobutton(row, text=label, value=value, variable=device,
+                            command=lambda: ctl.set_pref("dictation_device", device.get())).pack(
+                side="left", padx=(t.s(8), 0))
+        if st.get("notice"):
+            WrapLabel(box, text=st["notice"], style="Muted.TLabel").pack(fill="x")
+        row = t.frame(box)
+        row.pack(fill="x", pady=(t.s(8), 0))
+        ttk.Label(row, text="Language").pack(side="left")
+        langs = {"Detect automatically": "", "English": "en", "Persian (Farsi)": "fa", "French": "fr",
+                 "German": "de", "Spanish": "es"}
+        lang = ttk.Combobox(row, values=list(langs), state="readonly", width=22, font=t.fonts["label"])
+        lang.set(next((k for k, v in langs.items() if v == ctl.pref("dictation_language")), "Detect automatically"))
+        lang.pack(side="left", padx=(t.s(8), 0))
+        lang.bind("<<ComboboxSelected>>", lambda e: ctl.set_pref("dictation_language", langs[lang.get()]))
+
+    def _install_speech(self):
+        try:
+            self.ctl.install_speech_model()
+        except RuntimeError as e:
+            self.app.announce(str(e))
+            return
+        self.app.announce("Downloading the speech model. You can keep using the app.")
+        self.app.pump()
+        self.refresh()
+
+    def _dot_section(self):
+        t, ctl = self.theme, self.ctl
+        from app import slack_dot
+        box = self._section("Send to Dot")
+        WrapLabel(box, style="Muted.TLabel", text=(
+            "Optional. Ask for something in a chat (“put a study block on my calendar for Sunday”, "
+            "“send this to Dot: …”): the local model notices the request, the answering model writes the "
+            "message for Dot next to its answer, and the app posts exactly that text, as you, to your Slack DM "
+            "with Dot right away. A card under the answer shows the text and whether Slack confirmed it. Never "
+            "the conversation, contexts, goals or notes. Outbound only: Reflection doesn't read "
+            "Slack. It needs a Slack user token (xoxp-…) from your own Slack app with the user scopes chat:write, "
+            "im:write and users:read; the token is kept in Windows Credential Manager. See the README for the "
+            "five setup steps.")).pack(fill="x")
+        dest = ctl.dot_destination()
+        if dest is not None:
+            mode = "Automatic sending" if dest.mode == "auto" else \
+                "Manual handoff only (the token can't post: add the chat:write user scope)"
+            WrapLabel(box, style="TLabel", text=(
+                f"Verified: {dest.dot_name} ({dest.dot_id}) in {dest.team_name} ({dest.team_id}). Your DM: "
+                f"{dest.channel_id}. Sending as {dest.user_name} ({dest.user_id}). {mode}.")).pack(
+                fill="x", pady=(t.s(6), 0))
+        row = t.frame(box)
+        row.pack(fill="x", pady=(t.s(8), 0))
+        ttk.Label(row, text="User OAuth Token").pack(side="left")
+        token = ttk.Entry(row, show="•", width=40, font=t.fonts["label"])
+        token.pack(side="left", padx=(t.s(8), 0))
+        if dest is not None and ctl.dot_has_token():
+            ttk.Label(row, text="(saved; paste a new one to replace it)", style="Muted.TLabel").pack(
+                side="left", padx=(t.s(6), 0))
+        row = t.frame(box)
+        row.pack(fill="x", pady=(t.s(6), 0))
+        ttk.Label(row, text="Dot's name or member ID").pack(side="left")
+        who = ttk.Entry(row, width=28, font=t.fonts["label"])
+        who.insert(0, dest.dot_id if dest else slack_dot.DOT_NAME)
+        who.pack(side="left", padx=(t.s(8), 0))
+        row = t.frame(box)
+        row.pack(fill="x", pady=(t.s(8), 0))
+
+        def check():
+            try:
+                ctl.setup_dot(token.get(), who.get())
+            except ValueError as e:
+                self.dot_message = str(e)
+                self.refresh()
+                return
+            token.delete(0, "end")
+            self.dot_message = ""
+            self.app.announce("Checking with Slack…")
+            self.app.pump()
+
+        ttk.Button(row, text="Check and save", style="Accent.TButton", command=check).pack(side="left")
+        if dest is not None:
+            ttk.Button(row, text="Open DM in Slack", style="Link.TButton",
+                       command=lambda: self._open_dot()).pack(side="left", padx=(t.s(8), 0))
+            ttk.Button(row, text="Remove", style="Link.TButton",
+                       command=lambda: (ctl.forget_dot(), self.refresh())).pack(side="left", padx=(t.s(8), 0))
+        if self.dot_message:
+            WrapLabel(box, text=self.dot_message, style="TLabel").pack(fill="x", pady=(t.s(6), 0))
+
+    def _open_dot(self):
+        try:
+            self.ctl.open_dot_conversation()
+        except (ValueError, OSError) as e:
+            self.app.announce(f"Slack couldn't be opened: {e}")
 
     def _export(self, fmt):
         ext = ".json" if fmt == "json" else ".md"

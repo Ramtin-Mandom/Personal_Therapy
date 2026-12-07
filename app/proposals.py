@@ -1,53 +1,54 @@
-"""Structured proposals from a reply: context updates, new goals, goal changes, milestone updates and notes.
+"""Structured proposals from an answer: context updates, new goals, goal changes, milestone updates, notes and
+goal actions.
 
-Model output is only ever a proposal. `parse_reply` keeps a proposal only when it names a label the
-app actually sent (C1, G1, M1, ...) and has the fields its kind needs; placeholders are restored to
-the originals on this computer. Nothing is persisted until the user approves, and `apply` then writes
-it once (a proposal ID can only be applied once, so a retried approval cannot duplicate it).
+Model output is only ever a proposal. `parse_proposals` keeps a proposal only when it names a label the app
+actually gave the model (C1, G1, M1, ...) and has the fields its kind needs. Nothing is persisted until the
+user approves, and `apply` then writes it once (a proposal ID can only be applied once, so a retried approval
+cannot duplicate it).
 """
 import json
 
 from app import contexts_repo, db, goals_repo
-from app.redaction import restore
 
 KINDS = ("context_update", "goal_new", "goal_update", "milestone_status", "goal_note",
          "goal_status", "goal_complete", "goal_delete")
-# Only the app's own request pipeline (app/intent.py) makes the last three, from something the user asked for;
-# a reply from a provider can't propose them. They are applied the same way, once, after the user confirms.
-REQUEST_ONLY_KINDS = ("goal_status", "goal_complete", "goal_delete")
+# Only kept when the user asked for a change to their goals (the router's "goals" route): a model can't pause,
+# close, complete or delete a goal, reopen a milestone or add to a context on its own initiative.
+REQUEST_ONLY_KINDS = ("goal_status", "goal_complete", "goal_delete", "context_update")
 GOAL_STATUSES = ("active", "paused", "closed")
-# Chat cards that are not changes: a notice ("already met") and a choice between goals or milestones.
+# Chat cards that are not changes: a notice ("the answer didn't include the change you asked for").
 CARD_KINDS = ("notice", "choose")
+# A message for Dot (app/dot_flow.py): sent to Slack, never applied to the database.
+DOT_KIND = "dot_message"
 NOTE_KINDS = ("note", "progress", "setback")
 MAX_PROPOSALS = 4
 STATUSES = ("pending", "accepted", "dismissed", "in_review")
+REQUESTED = "You asked for this."
 
 
 class ProposalError(ValueError):
-    """The reply itself is unusable (as opposed to one bad proposal, which is dropped)."""
+    """The answer itself is unusable (as opposed to one bad proposal, which is dropped)."""
 
 
 def _s(value, limit):
     return str(value or "").strip()[:limit]
 
 
-def parse_reply(data, labels, mapping):
-    """Returns (reply text, [ {kind, payload, reason} ]). Raises ProposalError for an unusable reply."""
-    if not isinstance(data, dict) or not isinstance(data.get("reply"), str) or not data["reply"].strip():
-        raise ProposalError("the reply had no text")
-    reply = restore(data["reply"].strip(), mapping)
+def parse_proposals(items, labels, requested=False):
+    """Returns [ {kind, payload, reason} ], at most MAX_PROPOSALS, without duplicates. `requested`: the user
+    asked for a change to their goals, so the request-only kinds are allowed too."""
     out, seen = [], set()
-    for raw in data.get("proposals") or []:
+    for raw in items or []:
         if len(out) >= MAX_PROPOSALS:
             break
-        p = _validate(raw, labels, mapping) if isinstance(raw, dict) else None
+        p = _validate(raw, labels, requested) if isinstance(raw, dict) else None
         if p is None:
             continue
         key = (p["kind"], json.dumps(p["payload"], sort_keys=True))
         if key not in seen:
             seen.add(key)
             out.append(p)
-    return reply, out
+    return out
 
 
 def _label(labels, name, kind):
@@ -55,21 +56,14 @@ def _label(labels, name, kind):
     return v if v and v.get("type") == kind else None
 
 
-def _validate(raw, labels, mapping):
+def _validate(raw, labels, requested=False):
     kind = raw.get("kind")
-    reason = restore(_s(raw.get("reason"), 300), mapping)
-    text = restore(_s(raw.get("text"), 1200), mapping)
-    if kind == "context_update":
-        ctx = _label(labels, raw.get("target"), "context")
-        change = raw.get("change")
-        replaces = restore(_s(raw.get("replaces"), 1200), mapping)
-        if not ctx or change not in contexts_repo.CHANGES or not text or (change == "replace" and not replaces):
-            return None
-        return {"kind": kind, "reason": reason, "payload": {
-            "context_id": ctx["id"], "base_version": ctx["version"], "change": change, "text": text,
-            "replaces": replaces if change == "replace" else "", "reason": reason}}
+    reason = _s(raw.get("reason"), 300)
+    text = _s(raw.get("text"), 1200)
+    if kind in REQUEST_ONLY_KINDS:
+        return _requested(kind, raw, labels, text) if requested else None
     if kind == "goal_new":
-        title = restore(_s(raw.get("title"), 200), mapping)
+        title = _s(raw.get("title"), 200)
         if not title:
             return None
         ctx_ids = []
@@ -80,20 +74,19 @@ def _validate(raw, labels, mapping):
         milestones = []
         for m in (raw.get("milestones") or [])[:8]:
             if isinstance(m, dict) and _s(m.get("title"), 200):
-                milestones.append({"title": restore(_s(m.get("title"), 200), mapping),
-                                   "criteria": restore(_s(m.get("criteria"), 400), mapping)})
+                milestones.append({"title": _s(m.get("title"), 200), "criteria": _s(m.get("criteria"), 400)})
         return {"kind": kind, "reason": reason, "payload": {
-            "title": title, "outcome": restore(_s(raw.get("outcome"), 400), mapping), "context_ids": ctx_ids,
+            "title": title, "outcome": _s(raw.get("outcome"), 400), "context_ids": ctx_ids,
             "milestones": milestones, "reason": reason}}
     if kind == "goal_update":
-        return _goal_update(raw, labels, mapping, reason)
+        return _goal_update(raw, labels, reason)
     if kind == "milestone_status":
         m = _label(labels, raw.get("target"), "milestone")
         status = raw.get("status")
         if not m or status not in goals_repo.MILESTONE_STATUSES or status == m["status"]:
             return None
-        if m["status"] == "met":
-            # A met milestone only reopens when the user changes it; the agent's report becomes a setback note.
+        if m["status"] == "met" and not requested:
+            # A met milestone only reopens when the user asks; the model's report becomes a setback note.
             note = text or reason
             if not note:
                 return None
@@ -111,12 +104,34 @@ def _validate(raw, labels, mapping):
     return None
 
 
-def _goal_update(raw, labels, mapping, reason):
-    """A change to a goal that was sent (G1, ...): new title or outcome, and milestones to add, reword
+def _requested(kind, raw, labels, text):
+    """A goal action or context addition the user asked for. Its card says so ("Your request")."""
+    if kind == "context_update":
+        ctx = _label(labels, raw.get("target"), "context")
+        if not ctx or not text:
+            return None
+        return {"kind": kind, "reason": REQUESTED, "payload": {
+            "context_id": ctx["id"], "base_version": ctx["version"], "change": "append", "text": text,
+            "replaces": "", "reason": REQUESTED}}
+    g = _label(labels, raw.get("target"), "goal")
+    if not g:
+        return None
+    if kind == "goal_status":
+        status = raw.get("status")
+        if status not in GOAL_STATUSES or status == g.get("status"):
+            return None
+        return {"kind": kind, "reason": REQUESTED, "payload": {"goal_id": g["id"], "status": status,
+                                                              "reason": REQUESTED}}
+    return {"kind": kind, "reason": REQUESTED, "payload": {"goal_id": g["id"], "reason": REQUESTED}}
+
+
+def _goal_update(raw, labels, reason):
+    """A change to a goal the model was given (G1, ...): new title or outcome, and milestones to add, reword
     (an item whose "target" is one of this goal's milestone labels) or remove. None when nothing changes."""
     g = _label(labels, raw.get("target"), "goal")
     if not g:
         return None
+
     def mine(name):           # a milestone label of this goal, never another goal's
         m = _label(labels, name, "milestone")
         return m if m and m["goal_id"] == g["id"] else None
@@ -130,8 +145,8 @@ def _goal_update(raw, labels, mapping, reason):
     for item in (raw.get("milestones") or [])[:8]:
         if not isinstance(item, dict):
             continue
-        title = restore(_s(item.get("title"), 200), mapping)
-        criteria = restore(_s(item.get("criteria"), 400), mapping)
+        title = _s(item.get("title"), 200)
+        criteria = _s(item.get("criteria"), 400)
         if _s(item.get("target"), 10):
             m = mine(item.get("target"))
             if m and m["id"] not in remove and (title or criteria) and \
@@ -139,8 +154,8 @@ def _goal_update(raw, labels, mapping, reason):
                 edit.append({"milestone_id": m["id"], "title": title, "criteria": criteria})
         elif title:
             add.append({"title": title, "criteria": criteria})
-    title = restore(_s(raw.get("title"), 200), mapping)
-    outcome = restore(_s(raw.get("outcome"), 400), mapping)
+    title = _s(raw.get("title"), 200)
+    outcome = _s(raw.get("outcome"), 400)
     if not (title or outcome or add or edit or remove):
         return None
     return {"kind": "goal_update", "reason": reason, "payload": {

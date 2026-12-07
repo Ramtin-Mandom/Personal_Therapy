@@ -5,8 +5,8 @@ from tkinter import ttk
 from app import providers, remote_request
 from app.ui.widgets import ScrollPage, WrapLabel
 
-WARNING = ("Names and other identifying details were replaced on this computer, but redaction can miss things. Read "
-           "it before sending, and edit or remove anything you don't want to share. What you send becomes part of "
+WARNING = ("This is sent as you wrote it, names and details included. Read it before sending, and edit or remove "
+           "anything you don't want to share. What you send becomes part of "
            "this session's conversation with the provider: removing a context or tag later does not take back what "
            "earlier turns already sent.")
 
@@ -114,8 +114,8 @@ def show_sent(app, outbound):
     ttk.Button(win, text="Close", command=win.destroy).pack(side="bottom", anchor="e", padx=t.s(20), pady=t.s(12))
     head = f"Sent to {spec.vendor} · {spec.label}" if spec else "Sent to a remote provider"
     ttk.Label(win, text=head, style="Heading.TLabel").pack(anchor="w", padx=t.s(20), pady=(t.s(14), t.s(4)))
-    WrapLabel(win, text="This is the redacted request exactly as it left this computer, followed by the app's "
-                        "instructions. Your original words stay here.", style="Muted.TLabel").pack(fill="x",
+    WrapLabel(win, text="This is the request exactly as it left this computer, followed by the app's "
+                        "instructions.", style="Muted.TLabel").pack(fill="x",
                                                                                                  padx=t.s(20))
     text = outbound["request"] + "\n\n— App instructions —\n" + remote_request.HEADER
     box = _text(t, win, text, 20, editable=False)

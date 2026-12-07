@@ -1,57 +1,51 @@
-"""Requests in the chat to change goals, milestones and contexts, through the controller: temporary storage,
-a scripted local model and a fake remote provider. Synthetic text only; nothing leaves the test process."""
+"""Requests in a local chat to change goals, milestones and contexts, through the controller: the local model
+routes the message, answers in the router's format, and the app turns the proposals into cards. Temporary
+storage and a scripted local model; synthetic text only."""
 import json
-import re
 import time
 
 import pytest
 
-from app import intent, prompts, providers, redaction
+from app import router, session_commit
 from app.controller import Controller
 from app.domain import Feeling
 
 pytestmark = pytest.mark.integration
 
 
+def quoted(route, messages):
+    """A scripted route as the real router answers: True becomes the user's whole message as the quote."""
+    message = messages[1]["content"].rsplit("<<", 1)[1].rsplit(">>", 1)[0]
+    return json.dumps({k: (message if v is True else (v or "")) for k, v in route.items()})
+
+
 class Local:
-    """Local model stand-in: scripted answers for the request pipeline, an identity redaction, plain replies."""
+    """Local model stand-in: a scripted route, scripted routed answers (router format) and plain replies."""
 
     def __init__(self):
-        self.classify = {"requests": []}
-        self.drafts = []
-        self.calls = []
+        self.route = {"dot": False, "goals": False}
+        self.answers = []          # routed answers, in order: dicts, or raw text
+        self.calls = []            # "route", "routed" or "plain" per call
+        self.routed_messages = None
 
     def list_models(self):
         return ["qwen3.5:9b"]
 
     def chat(self, model, messages, num_predict, token, json_schema=None, **kw):
-        system = messages[0]["content"]
-        self.calls.append(system[:40])
-        if system == intent.CLASSIFY_SYSTEM:
-            return json.dumps(self.classify), 5
-        if system == intent.DRAFT_SYSTEM:
-            return json.dumps(self.drafts.pop(0)), 5
-        if system == redaction.REDACT_SYSTEM:
-            req = json.loads(messages[1]["content"])
-            return json.dumps({"segments": req["segments"], "entities": []}), 5
-        if json_schema is prompts.REVIEW_SCHEMA:
-            return json.dumps({"summary": "You talked about goals.", "proposals": []}), 5
-        self.last_reply_messages = messages
+        if messages[0]["content"] == router.ROUTE_SYSTEM:
+            self.calls.append("route")
+            return quoted(self.route, messages), 5
+        if json_schema is session_commit.COMMIT_SCHEMA:
+            return json.dumps({"summary": "You talked about goals.", "contexts": [], "goals": []}), 5
+        if json_schema is router.OUTPUT_SCHEMA:
+            self.calls.append("routed")
+            self.routed_messages = messages
+            answer = self.answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return (answer if isinstance(answer, str) else json.dumps(answer)), 5
+        self.calls.append("plain")
         return "A local reply.", 5
-
-
-class Provider:
-    def __init__(self):
-        self.replies, self.calls, self.made = [], [], set()
-
-    def check(self):
-        return providers.Availability(True, "", "fake")
-
-    def send(self, *, conversation_id, create, prompt, system, schema, cwd, token, timeout=300, on_conversation=None):
-        self.calls.append(prompt)
-        self.made.add(conversation_id)
-        reply = self.replies.pop(0) if self.replies else {"reply": "Okay.", "proposals": []}
-        return providers.RemoteResult(reply(prompt) if callable(reply) else reply, conversation_id)
 
 
 def settle(ctl, timeout=5):
@@ -67,10 +61,8 @@ def settle(ctl, timeout=5):
 
 @pytest.fixture
 def env(tmp_path):
-    local, provider = Local(), Provider()
-    ctl = Controller(str(tmp_path), client=local, adapters=lambda pid: provider)
-    ctl.set_remote_provider("claude-sonnet-5-5")
-    ctl.provider_status = {s.id: providers.Availability(True) for s in providers.SPECS}
+    local = Local()
+    ctl = Controller(str(tmp_path), client=local)
     study = ctl.create_context("Study", "Second year.")
     exam = ctl.add_goal("Pass the statistics exam", [study],
                         milestones=[{"title": "Book the exam", "criteria": "Confirmation email"},
@@ -79,12 +71,18 @@ def env(tmp_path):
     read = ctl.add_goal("Read more novels", [study])
     ctl.select_context(study)
     ctl.set_settings(feeling=Feeling.READY)
-    yield ctl, local, provider, {"study": study, "exam": exam, "run": run, "read": read}
+    yield ctl, local, {"study": study, "exam": exam, "run": run, "read": read}
     ctl.shutdown()
 
 
-def req(intent_name, target="", title="", text=""):
-    return {"requests": [{"intent": intent_name, "target": target, "title": title, "text": text}]}
+def blank(**kw):
+    base = {"kind": "", "target": "", "change": "", "text": "", "replaces": "", "title": "", "outcome": "",
+            "contexts": [], "milestones": [], "remove": [], "status": "", "note_kind": "", "reason": "Asked"}
+    return base | kw
+
+
+def answer(text="Okay.", dot="", proposals=()):
+    return {"answer": text, "dot": dot, "proposals": list(proposals)}
 
 
 def say(ctl, text):
@@ -96,198 +94,97 @@ def cards(ctl):
     return ctl.chat_proposals()
 
 
-# ---------------------------------------------------------------- local sessions
-
-def test_unrelated_message_never_reaches_the_request_step(env):
-    ctl, local, _, _ = env
+def test_plain_talk_gets_a_plain_answer_without_a_routing_call(env):
+    ctl, local, _ = env
     say(ctl, "I feel a bit flat today.")
-    assert intent.CLASSIFY_SYSTEM[:40] not in local.calls and cards(ctl) == []
+    assert local.calls == ["plain"] and cards(ctl) == []
 
 
-def test_finishing_a_milestone(env):
-    ctl, local, _, ids = env
-    local.classify = req("milestone_met", "M1")
+def test_a_routed_answer_is_split_into_the_reply_and_cards(env):
+    ctl, local, ids = env
+    local.route = {"dot": False, "goals": True}
+    local.answers = [answer("Well done on booking it.", proposals=[blank(kind="milestone_status", target="M1",
+                                                                         status="met")])]
     say(ctl, "I booked the exam this morning!")
+    assert local.calls == ["route", "routed"]
+    task = local.routed_messages[-1]["content"]
+    assert router.GOALS_TASK in task and router.FORMAT in task and "M1 milestone of G1 [open]: Book the exam" in task
+    assert ctl.turns()[-1]["text"] == "Well done on booking it."           # only the answer is the reply
     [card] = cards(ctl)
-    user_turn = next(t["id"] for t in ctl.turns() if t["role"] == "user")
-    assert card["kind"] == "milestone_status" and card["turn_id"] == user_turn
-    assert any("mark a milestone as met (Book the exam)" in m["content"] for m in local.last_reply_messages
-               if m["role"] == "system")
+    assert card["kind"] == "milestone_status" and card["turn_id"] == ctl.turns()[-1]["id"]
     ctl.accept_proposal(card["id"])
     assert ctl.goal_progress(ids["exam"])["label"] == "1 of 2 milestones met"
-    # saying it again: the app checks and says it is already met
-    local.classify = req("milestone_met", "M1")
-    say(ctl, "I booked the exam, did I tell you?")
-    [notice] = cards(ctl)
-    assert notice["kind"] == "notice" and "already marked met" in notice["payload"]["text"]
-    ctl.acknowledge(notice["id"])
-    assert cards(ctl) == []
 
 
-def test_changing_a_goal_is_drafted_locally_and_applied(env):
-    ctl, local, _, ids = env
-    local.classify = req("goal_change", "G2", text="make it a 10k")
-    local.drafts = [{"kind": "goal_update", "target": "G2", "title": "Run a 10k", "outcome": "", "contexts": [],
-                     "milestones": [{"target": "", "title": "Run 8k", "criteria": "Logged once"}], "remove": [],
-                     "reason": ""}]
-    say(ctl, "Can you change my running goal to a 10k?")
-    [card] = cards(ctl)
-    info = ctl.describe_proposal(card)
-    assert info["detail"].splitlines() == ["Title: Run a 5k → Run a 10k", "Add milestone: Run 8k (done when: Logged once)"]
-    ctl.accept_proposal(card["id"])
-    assert ctl.goal(ids["run"])["text"] == "Run a 10k"
-    assert [m["title"] for m in ctl.milestones(ids["run"])] == ["Buy running shoes", "Run 8k"]
-
-
-def test_delete_pause_and_complete(env):
-    ctl, local, _, ids = env
-    local.classify = req("goal_delete", "G3")
+def test_goal_actions_the_user_asked_for(env):
+    ctl, local, ids = env
+    local.route = {"dot": False, "goals": True}
+    local.answers = [answer(proposals=[blank(kind="goal_delete", target="G3")]),
+                     answer(proposals=[blank(kind="goal_status", target="G2", status="paused")]),
+                     answer(proposals=[blank(kind="goal_update", target="G2", title="Run a 10k",
+                                             milestones=[{"target": "", "title": "Run 8k", "criteria": "Logged once"}])])]
     say(ctl, "Please delete my reading goal.")
     [card] = cards(ctl)
     assert card["kind"] == "goal_delete" and "Deletes the goal" in ctl.describe_proposal(card)["detail"]
     ctl.accept_proposal(card["id"])
     assert ctl.goal(ids["read"]) is None
-
-    local.classify = req("goal_pause", "G2")
     say(ctl, "Pause the running goal for a while.")
     ctl.accept_proposal(cards(ctl)[0]["id"])
     assert ctl.goal(ids["run"])["status"] == "paused"
-
-    local.classify = req("goal_complete", "G1")
-    say(ctl, "Mark the statistics exam goal as complete.")
-    [notice] = cards(ctl)
-    assert notice["kind"] == "notice" and "Book the exam; Do a mock test" in notice["payload"]["text"]
-    ctl.acknowledge(notice["id"])
-    for m in ctl.milestones(ids["exam"]):
-        ctl.set_milestone_status(m["id"], "met")
-    say(ctl, "Mark the statistics exam goal as complete.")
-    ctl.accept_proposal(cards(ctl)[0]["id"])
-    assert [a["id"] for a in ctl.achievements()] == [ids["exam"]]
-
-
-def test_an_unclear_target_asks_the_user_to_choose(env):
-    ctl, local, _, ids = env
-    local.classify = req("goal_pause")
-    say(ctl, "I want to pause a goal.")
-    [choice] = cards(ctl)
-    assert choice["kind"] == "choose"
-    assert {o["name"] for o in choice["payload"]["options"]} == {"Read more novels", "Run a 5k",
-                                                                 "Pass the statistics exam"}
-    assert ctl.choose_option(choice["id"], ids["run"]) == {"drafting": False}
+    say(ctl, "Change my running goal to a 10k.")
     [card] = cards(ctl)
-    assert card["kind"] == "goal_status" and card["payload"] == {"goal_id": ids["run"], "status": "paused",
-                                                                 "reason": "You asked for this."}
-    with pytest.raises(ValueError):
-        ctl.choose_option(choice["id"], ids["run"])               # a choice is made once
-
-
-def test_choice_that_needs_a_draft(env):
-    ctl, local, _, ids = env
-    local.classify = req("goal_change")
-    say(ctl, "I want to change a goal so it's more realistic.")
-    [choice] = cards(ctl)
-    local.drafts = [{"kind": "goal_update", "target": "G1", "title": "", "outcome": "Pass with a C or better",
-                     "contexts": [], "milestones": [], "remove": [], "reason": ""}]
-    assert ctl.choose_option(choice["id"], ids["exam"]) == {"drafting": True}
-    settle(ctl)
-    [card] = cards(ctl)
-    assert card["kind"] == "goal_update" and card["payload"]["outcome"] == "Pass with a C or better"
-
-
-def test_model_down_still_handles_a_clearly_named_request(env):
-    ctl, local, _, ids = env
-    local.classify = "this is not json"
-    say(ctl, "I booked the exam!")
-    [card] = cards(ctl)
-    assert card["kind"] == "milestone_status"
-
-
-def test_notices_and_choices_are_not_carried_into_the_review(env):
-    ctl, local, _, _ = env
-    local.classify = req("goal_pause")
-    say(ctl, "pause a goal")
-    local.classify = req("goal_change", "G2")
-    local.drafts = [{"kind": "goal_update", "target": "G2", "title": "Run a 10k", "outcome": "", "contexts": [],
-                     "milestones": [], "remove": [], "reason": ""}]
-    say(ctl, "change my running goal to a 10k")
-    ctl.end_session()
-    settle(ctl)
-    kinds = [p.kind for p in ctl.review_draft()["proposals"]]
-    assert kinds == ["goal_update"]                    # the open choice was closed; the change waits in the review
-
-
-# ---------------------------------------------------------------- remote-assisted sessions
-
-def remote(ctl, text):
-    ctl.set_route("remote")
-    ctl.prepare_remote(text)
-    settle(ctl)
-    if ctl.prepared is not None:
-        ctl.approve_remote()
-        settle(ctl)
-
-
-def proposal(**kw):
-    base = {"kind": "", "target": "", "change": "", "text": "", "replaces": "", "title": "", "outcome": "",
-            "contexts": [], "milestones": [], "remove": [], "status": "", "note_kind": "", "reason": "Asked"}
-    return base | kw
-
-
-def test_remote_drafts_a_goal_change_the_local_model_recognised(env):
-    ctl, local, provider, ids = env
-    local.classify = req("goal_change", "G2", text="make it a 10k")       # G2 in the local catalog
-
-    def answer(prompt):           # the provider uses the label the app request names (its own numbering)
-        lab = re.search(r"goal_update proposal with target (G\d+)", prompt).group(1)
-        assert f"{lab} Run a 5k" in prompt
-        return {"reply": "A 10k, nice.", "proposals": [
-            proposal(kind="goal_update", target=lab, title="Run a 10k"),
-            proposal(kind="goal_update", target=lab, title="Run a marathon")]}       # one change only
-    provider.replies = [answer]
-    remote(ctl, "Can you change my running goal to a 10k?")
-    sent = provider.calls[-1]
-    assert "APP REQUEST (from the app)" in sent
-    assert "make it a 10k" not in sent.split("<<DATA")[0]        # no user words in the app's own part
-    assert intent.DRAFT_SYSTEM[:40] not in local.calls          # drafted remotely, not locally
-    [card] = cards(ctl)
-    assert card["kind"] == "goal_update" and card["payload"]["title"] == "Run a 10k"
-    assert card["payload"]["goal_id"] == ids["run"]
+    assert ctl.describe_proposal(card)["detail"].splitlines() == [
+        "Title: Run a 5k → Run a 10k", "Add milestone: Run 8k (done when: Logged once)"]
     ctl.accept_proposal(card["id"])
     assert ctl.goal(ids["run"])["text"] == "Run a 10k"
 
 
-def test_remote_reply_without_the_requested_change_gets_a_fallback(env):
-    ctl, local, provider, _ = env
-    local.classify = req("goal_add", title="Learn to swim")
-    provider.replies = [{"reply": "Swimming sounds lovely.", "proposals": []}]
-    remote(ctl, "Add a goal to learn to swim.")
+def test_an_answer_without_the_change_gets_a_notice(env):
+    ctl, local, _ = env
+    local.route = {"dot": False, "goals": True}
+    local.answers = [answer("Tell me more about that goal.")]
+    say(ctl, "I want to change a goal.")
+    [notice] = cards(ctl)
+    assert notice["kind"] == "notice" and "didn't include the change" in notice["payload"]["text"]
+    ctl.acknowledge(notice["id"])
+    assert cards(ctl) == []
+
+
+def test_an_answer_in_the_wrong_format_falls_back_to_a_plain_answer(env):
+    ctl, local, _ = env
+    local.route = {"dot": False, "goals": True}
+    local.answers = ["Sure, I paused it."]                      # not the router's format
+    say(ctl, "Pause my running goal.")
+    assert local.calls == ["route", "routed", "plain"]
+    assert [t["role"] for t in ctl.turns()] == ["user", "assistant"]
+    assert ctl.turns()[-1]["text"] == "A local reply."
     [notice] = cards(ctl)
     assert notice["kind"] == "notice" and "didn't include the change" in notice["payload"]["text"]
 
 
-def test_remote_does_not_repeat_what_the_app_handled(env):
-    ctl, local, provider, ids = env
-    local.classify = req("milestone_met", "M1")
-    provider.replies = [{"reply": "Well done!", "proposals": [proposal(kind="milestone_status", target="M1",
-                                                                         status="met")]}]
-    remote(ctl, "I booked the statistics exam!")
-    assert "do not propose: milestone_status for M1" in provider.calls[-1]
-    [card] = cards(ctl)
-    assert card["kind"] == "milestone_status" and card["payload"]["reason"] == "You asked for this."
+def test_a_failed_reply_is_routed_again_on_retry(env):
+    ctl, local, _ = env
+    local.route = {"dot": False, "goals": True}
+    local.answers = [RuntimeError("runner crashed"),
+                     answer(proposals=[blank(kind="goal_status", target="G2", status="paused")])]
+    say(ctl, "Pause my running goal.")
+    user = ctl.turns()[-1]
+    assert user["role"] == "user" and user["delivery"] == "unanswered" and cards(ctl) == []
+    ctl.retry(user["id"])
+    settle(ctl)
+    assert [t["role"] for t in ctl.turns()] == ["user", "assistant"]
+    assert [c["kind"] for c in cards(ctl)] == ["goal_status"]             # made once, with the answer
+    assert local.calls == ["route", "routed", "route", "routed"]
 
 
-def test_unclear_milestone_is_left_to_the_remote_provider_first(env):
-    ctl, local, provider, ids = env
-    local.classify = {"requests": [{"intent": "milestone_met", "target": "", "title": "", "text": ""}]}
-    provider.replies = [{"reply": "Nice!", "proposals": [proposal(kind="milestone_status", target="M2",
-                                                                  status="met")]}]
-    remote(ctl, "I finished one of the exam milestones today")
-    assert "couldn't tell which" in provider.calls[-1]
-    [card] = cards(ctl)
-    mock = next(m for m in ctl.milestones(ids["exam"]) if m["title"] == "Do a mock test")
-    assert card["kind"] == "milestone_status" and card["payload"]["milestone_id"] == mock["id"]
-    # when the provider can't tell either, the user gets the choice
-    provider.replies = [{"reply": "Which one?", "proposals": []}]
-    remote(ctl, "I finished one of the exam milestones today")
-    choice = [c for c in cards(ctl) if c["kind"] == "choose"]
-    assert len(choice) == 1 and {o["name"] for o in choice[0]["payload"]["options"]} >= {"Book the exam"}
+def test_end_session_closes_open_cards_without_applying_them(env):
+    ctl, local, ids = env
+    local.route = {"dot": False, "goals": True}
+    local.answers = [answer(), answer(proposals=[blank(kind="goal_update", target="G2", title="Run a 10k")])]
+    say(ctl, "pause a goal")
+    say(ctl, "change my running goal to a 10k")
+    ctl.end_session()
+    settle(ctl)
+    # the notice is just closed; the unconfirmed change is listed, not applied
+    assert ctl.last_commit()["record"]["unconfirmed"] == ["goal_update"]
+    assert ctl.chat_proposals() == [] and ctl.goal(ids["run"])["text"] == "Run a 5k"

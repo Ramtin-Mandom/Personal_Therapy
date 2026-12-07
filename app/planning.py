@@ -147,15 +147,15 @@ class PlanningMixin:
         return proposals.list_chat_proposals(self.conn_for(sid), sid, statuses)
 
     def accept_proposal(self, proposal_id, payload=None):
-        """Applies a new goal, milestone update or goal note the user accepted (optionally adjusted).
-        Context updates wait for the session review. Returns {"goal_ready": goal ID or None}."""
+        """Applies a change the user accepted in the chat (optionally adjusted). Returns
+        {"goal_ready": goal ID or None, "record": the changed record's ID}."""
         sid = self.current.id
         conn = self.conn_for(sid)
         row = proposals.get_chat_proposal(conn, proposal_id)
         if row is None or row["status"] != "pending":
             raise ValueError("this suggestion was already handled")
-        if row["kind"] == "context_update":
-            raise ValueError("Context updates are reviewed when you end the session.")
+        if row["kind"] == proposals.DOT_KIND:
+            raise ValueError("A message for Dot is sent, not saved.")
         adjusted = payload is not None and payload != row["payload"]
         payload = payload or row["payload"]
         if row["kind"] == "goal_new" and not payload.get("context_ids"):
@@ -185,6 +185,8 @@ class PlanningMixin:
     def describe_proposal(self, p):
         """Plain-text title and details for showing a proposal, resolving IDs to names."""
         pl, kind = p["payload"], p["kind"]
+        if kind == proposals.DOT_KIND:
+            return {"title": "Message for Dot", "detail": pl["text"], "stale": False}
         if kind == "context_update":
             ctx = self.context(pl["context_id"])
             name = ctx["name"] if ctx else "a deleted context"

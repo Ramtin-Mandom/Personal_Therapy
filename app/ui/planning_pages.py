@@ -205,7 +205,6 @@ class GoalsPage(_Page):
         self._new_goal_form(not goals)
         for g in goals:
             self._goal_row(g, g["id"] == self.selected)
-        self._next_step()
 
     def _new_goal_form(self, primary):
         t = self.theme
@@ -437,36 +436,6 @@ class GoalsPage(_Page):
             self.ctl.delete_goal(g["id"])
             self.app.refresh_progress()
             self.refresh()
-
-    def _next_step(self):
-        t = self.theme
-        step = self.ctl.next_step()
-        box = t.frame(self.body)
-        box.pack(fill="x", padx=t.s(24), pady=(t.s(24), t.s(8)))
-        ttk.Label(box, text="Agreed next step", style="Heading.TLabel").pack(anchor="w")
-        WrapLabel(box, text="One small step you've agreed with yourself. It shows in the Progress panel and "
-                            "can be offered as context.", style="Muted.TLabel").pack(fill="x")
-        row = t.frame(box)
-        row.pack(fill="x", pady=(t.s(6), 0))
-        entry = ttk.Entry(row, font=t.fonts["label"])
-        if step:
-            entry.insert(0, step["text"])
-        entry.pack(side="left", fill="x", expand=True)
-
-        def save():
-            if not entry.get().strip():
-                self.app.announce("Write the next step first")
-                return
-            current = self.ctl.next_step()
-            (self.ctl.edit_memory(current["id"], entry.get()) if current else self.ctl.set_next_step(entry.get()))
-            self.app.announce("Next step saved")
-            self.app.refresh_progress()
-
-        ttk.Button(row, text="Save next step", command=save).pack(side="left", padx=(t.s(8), 0))
-        if step:
-            ttk.Button(row, text="Clear", command=lambda: (self.ctl.delete_memory(step["id"]),
-                                                           self.app.refresh_progress(), self.refresh())).pack(
-                side="left", padx=(t.s(8), 0))
 
 
 # ====================================================================== Progress

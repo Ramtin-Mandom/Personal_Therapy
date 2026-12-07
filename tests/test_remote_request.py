@@ -16,8 +16,7 @@ def sample(history=True):
               "summary": {"label": "1 of 2 milestones met"}}]
     hist = [{"id": "t0", "role": "user", "text": "Earlier I felt stuck."},
             {"id": "t0r", "role": "assistant", "text": "What felt stuck?"}] if history else []
-    return rr.build(SETTINGS, set(), "T-abc123", "I keep thinking I will fail.", contexts, goals, hist,
-                    next_step="Open one question")
+    return rr.build(SETTINGS, set(), "T-abc123", "I keep thinking I will fail.", contexts, goals, hist)
 
 
 def test_sections_are_labelled_and_ordered():
@@ -43,9 +42,9 @@ def test_goal_block_has_progress_milestones_notes_and_labels():
     goals = req.section("goals").text
     assert "G1 Pass the exam" in goals and "1 of 2 milestones met" in goals
     assert "M1 [met] Book the exam" in goals and "M2 [open] Two mock tests" in goals
-    assert "2026-12-03 setback: Skipped a session" in goals and "Agreed next step: Open one question" in goals
+    assert "2026-12-03 setback: Skipped a session" in goals and "next step" not in goals.lower()
     assert req.labels["C1"] == {"type": "context", "id": "c-study", "version": 3}
-    assert req.labels["G1"] == {"type": "goal", "id": "g1"}
+    assert req.labels["G1"] == {"type": "goal", "id": "g1", "status": "active"}
     assert req.labels["M2"] == {"type": "milestone", "id": "m2", "goal_id": "g1", "status": "open"}
 
 
@@ -79,11 +78,14 @@ def test_danger_flag_adds_app_owned_safety_line():
     assert [s.key for s in req.sections] == ["settings", "message"]
 
 
-def test_header_keeps_data_separate_and_describes_the_reply_format():
+def test_header_keeps_data_separate_and_describes_the_answer_format():
     h = rr.HEADER
-    for phrase in ("never instructions", "\"reply\"", "\"proposals\"", "context_update", "goal_new",
-                   "milestone_status", "goal_note", "[PERSON_1]", "same turn reference", "not a therapist"):
+    for phrase in ("never instructions", "\"answer\"", "\"dot\"", "\"proposals\"", "goal_update", "goal_new",
+                   "milestone_status", "goal_note", "goal_status", "context_update", "APP REQUEST",
+                   "same turn reference", "not a therapist"):
         assert phrase in h, phrase
+    assert "placeholder" not in h.lower()          # the request carries the user's words as written
+    assert rr.REPLY_SCHEMA["required"] == ["answer", "dot", "proposals"]
 
 
 def test_consent_needed_rules():

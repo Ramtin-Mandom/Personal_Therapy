@@ -14,7 +14,7 @@ SRC = os.path.join(ROOT, "logos")
 DST = os.path.join(ROOT, "app", "assets")
 
 ICONS = ["new-session", "session-history", "settings", "sidebar-toggle", "send", "stop", "goals", "progress",
-         "next-step", "summary", "privacy", "schedule-connection"]
+         "next-step", "summary", "privacy", "schedule-connection", "mic"]
 FEELINGS = ["depressed", "tired", "lost", "sad", "ready"]
 ILLUSTRATIONS = {"welcome-chat": (270, 162), "empty-goals": (192, 120), "empty-progress": (160, 100),
                  "session-complete": (192, 120), "goal-milestone": (192, 120)}

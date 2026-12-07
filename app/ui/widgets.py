@@ -87,6 +87,42 @@ class WrapLabel(ttk.Label):
             self.configure(wraplength=max(40, event.width - 4))
 
 
+class Tooltip:
+    """Shows a widget's text in a small popup while the pointer rests on it (for icon-only buttons, whose
+    text stays their accessible name). `text` is read when shown, so it follows state changes."""
+
+    def __init__(self, widget, text=None, delay=500):
+        self.widget, self.text, self.delay = widget, text, delay
+        self._job = self._tip = None
+        widget.bind("<Enter>", self._schedule, add="+")
+        widget.bind("<Leave>", self._hide, add="+")
+        widget.bind("<ButtonPress>", self._hide, add="+")
+
+    def _schedule(self, _event=None):
+        self._hide()
+        self._job = self.widget.after(self.delay, self._show)
+
+    def _show(self):
+        self._job = None
+        text = self.text() if callable(self.text) else (self.text or str(self.widget.cget("text")))
+        if not text or not self.widget.winfo_ismapped():
+            return
+        self._tip = tk.Toplevel(self.widget)
+        self._tip.wm_overrideredirect(True)
+        x = self.widget.winfo_rootx()
+        y = self.widget.winfo_rooty() + self.widget.winfo_height() + 4
+        self._tip.wm_geometry(f"+{x}+{y}")
+        ttk.Label(self._tip, text=text, relief="solid", borderwidth=1, padding=(6, 3)).pack()
+
+    def _hide(self, _event=None):
+        if self._job:
+            self.widget.after_cancel(self._job)
+            self._job = None
+        if self._tip is not None:
+            self._tip.destroy()
+            self._tip = None
+
+
 def clear(frame):
     for child in frame.winfo_children():
         child.destroy()

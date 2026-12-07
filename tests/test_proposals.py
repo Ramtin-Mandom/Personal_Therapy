@@ -1,4 +1,4 @@
-"""Validation and application of structured proposals from a reply. Synthetic data only."""
+"""Validation and application of structured proposals from an answer. Synthetic data only."""
 import pytest
 
 from app import contexts_repo, goals_repo
@@ -6,12 +6,11 @@ from app import proposals as pr
 
 LABELS = {"C1": {"type": "context", "id": "c1", "version": 2},
           "C2": {"type": "context", "id": "c2", "version": 1},
-          "G1": {"type": "goal", "id": "g1"},
+          "G1": {"type": "goal", "id": "g1", "status": "active"},
           "M1": {"type": "milestone", "id": "m1", "goal_id": "g1", "status": "open"},
           "M2": {"type": "milestone", "id": "m2", "goal_id": "g1", "status": "met"},
-          "G2": {"type": "goal", "id": "g2"},
+          "G2": {"type": "goal", "id": "g2", "status": "paused"},
           "M3": {"type": "milestone", "id": "m3", "goal_id": "g2", "status": "open"}}
-MAPPING = {"[PERSON_1]": "Alex"}
 
 
 def item(**kw):
@@ -21,67 +20,75 @@ def item(**kw):
     return base
 
 
-def parse(*items, reply="Thanks for sharing."):
-    return pr.parse_reply({"reply": reply, "proposals": list(items)}, LABELS, MAPPING)
+def parse(*items, requested=False):
+    return pr.parse_proposals(list(items), LABELS, requested=requested)
 
 
-def test_reply_placeholders_are_restored_locally():
-    text, props = parse(reply="How did [PERSON_1] react?")
-    assert text == "How did Alex react?" and props == []
+def test_text_is_kept_as_written():
+    [p] = parse(item(kind="goal_note", target="G1", note_kind="note", text="Ran with Alex in Leeds."))
+    assert p["payload"]["text"] == "Ran with Alex in Leeds."
 
 
-def test_reply_must_be_text():
-    for bad in ({"reply": "", "proposals": []}, {"proposals": []}, {"reply": 3}, "nope"):
-        with pytest.raises(pr.ProposalError):
-            pr.parse_reply(bad, LABELS, MAPPING)
-
-
-def test_context_update_append_and_replace():
-    _, props = parse(item(kind="context_update", target="C1", change="append", text="[PERSON_1] moved out."),
-                     item(kind="context_update", target="C2", change="replace", text="Works nights.",
-                          replaces="Works days."))
-    a, b = props
-    assert a["kind"] == "context_update"
-    assert a["payload"] == {"context_id": "c1", "base_version": 2, "change": "append",
-                            "text": "Alex moved out.", "replaces": "", "reason": "because"}
-    assert b["payload"]["replaces"] == "Works days."
+def test_request_only_kinds_need_a_request():
+    asked = [item(kind="context_update", target="C1", text="Moved out."), item(kind="goal_status", target="G1",
+             status="paused"), item(kind="goal_complete", target="G1"), item(kind="goal_delete", target="G2")]
+    assert parse(*asked) == []              # a model can't do these on its own initiative
+    props = parse(*asked, requested=True)
+    assert [p["kind"] for p in props] == ["context_update", "goal_status", "goal_complete", "goal_delete"]
+    assert props[0]["payload"] == {"context_id": "c1", "base_version": 2, "change": "append", "text": "Moved out.",
+                                   "replaces": "", "reason": pr.REQUESTED}
+    assert props[1]["payload"] == {"goal_id": "g1", "status": "paused", "reason": pr.REQUESTED}
+    assert props[3]["payload"] == {"goal_id": "g2", "reason": pr.REQUESTED}
 
 
 @pytest.mark.parametrize("bad", [
-    item(kind="context_update", target="C9", change="append", text="x"),     # not a selected context
-    item(kind="context_update", target="G1", change="append", text="x"),     # wrong label type
-    item(kind="context_update", target="C1", change="rewrite", text="x"),
-    item(kind="context_update", target="C1", change="replace", text="x"),     # replace needs a passage
-    item(kind="context_update", target="C1", change="append", text=" "),
+    item(kind="goal_status", target="G1", status="active"),       # already active
+    item(kind="goal_status", target="G1", status="done"),
+    item(kind="goal_status", target="M1", status="paused"),       # wrong label type
+    item(kind="goal_delete", target="G9"),
+    item(kind="context_update", target="C9", text="x"),
+    item(kind="context_update", target="C1", text=" "),
+])
+def test_invalid_requested_proposals_are_dropped(bad):
+    assert parse(bad, requested=True) == []
+
+
+@pytest.mark.parametrize("bad", [
     item(kind="milestone_status", target="M7", status="met"),
     item(kind="milestone_status", target="M1", status="done"),
     item(kind="goal_note", target="G5", note_kind="note", text="x"),
     item(kind="goal_note", target="G1", note_kind="win", text="x"),
     item(kind="goal_new", title=" "),
     item(kind="mystery", text="x"),
+    item(kind="dot_message", text="x"),                           # the message for Dot isn't a proposal
 ])
 def test_invalid_proposals_are_dropped(bad):
-    assert parse(bad)[1] == []
+    assert parse(bad) == []
 
 
-def test_goal_new_keeps_only_selected_contexts_and_valid_milestones():
-    _, [p] = parse(item(kind="goal_new", title="Run a 5k", outcome="Finish without walking",
-                        contexts=["C1", "C9", "C1"],
-                        milestones=[{"title": "Run 2k", "criteria": "Logged once"}, {"title": " ", "criteria": ""}]))
+def test_goal_new_keeps_only_given_contexts_and_valid_milestones():
+    [p] = parse(item(kind="goal_new", title="Run a 5k", outcome="Finish without walking",
+                     contexts=["C1", "C9", "C1"],
+                     milestones=[{"title": "Run 2k", "criteria": "Logged once"}, {"title": " ", "criteria": ""}]))
     assert p["payload"] == {"title": "Run a 5k", "outcome": "Finish without walking", "context_ids": ["c1"],
                             "milestones": [{"title": "Run 2k", "criteria": "Logged once"}], "reason": "because"}
 
 
 def test_milestone_met_and_setback_rules():
-    _, props = parse(item(kind="milestone_status", target="M1", status="met", reason="Booked it"),
-                     item(kind="milestone_status", target="M2", status="open", text="Lost the booking"),
-                     item(kind="milestone_status", target="M2", status="met"))
+    props = parse(item(kind="milestone_status", target="M1", status="met", reason="Booked it"),
+                  item(kind="milestone_status", target="M2", status="open", text="Lost the booking"),
+                  item(kind="milestone_status", target="M2", status="met"))
     assert props[0]["kind"] == "milestone_status"
     assert props[0]["payload"] == {"milestone_id": "m1", "goal_id": "g1", "status": "met", "reason": "Booked it"}
-    # reopening a met milestone is never proposed: it becomes a setback note for the user to confirm
+    # reopening a met milestone isn't proposed on the model's own initiative: it becomes a setback note
     assert props[1]["kind"] == "goal_note"
     assert props[1]["payload"]["note_kind"] == "setback" and props[1]["payload"]["goal_id"] == "g1"
     assert len(props) == 2          # "met" for an already met milestone changes nothing and is dropped
+
+
+def test_reopening_a_milestone_when_the_user_asked():
+    [p] = parse(item(kind="milestone_status", target="M2", status="open"), requested=True)
+    assert p["kind"] == "milestone_status" and p["payload"]["status"] == "open"
 
 
 def ms(target="", title="", criteria=""):
@@ -89,10 +96,10 @@ def ms(target="", title="", criteria=""):
 
 
 def test_goal_update_collects_each_kind_of_change():
-    _, [p] = parse(item(kind="goal_update", target="G1", title="Run a 10k with [PERSON_1]", outcome="",
-                        milestones=[ms("", "Run 8k", "Logged once"), ms("M1", "", "Twice a week"),
-                                    ms("M3", "Not mine")],          # another goal's milestone is ignored
-                        remove=["M2", "M3", "M9"]))
+    [p] = parse(item(kind="goal_update", target="G1", title="Run a 10k with Alex", outcome="",
+                     milestones=[ms("", "Run 8k", "Logged once"), ms("M1", "", "Twice a week"),
+                                 ms("M3", "Not mine")],          # another goal's milestone is ignored
+                     remove=["M2", "M3", "M9"]))
     assert p["kind"] == "goal_update"
     assert p["payload"] == {"goal_id": "g1", "title": "Run a 10k with Alex", "outcome": "",
                             "add": [{"title": "Run 8k", "criteria": "Logged once"}],
@@ -107,17 +114,17 @@ def test_goal_update_collects_each_kind_of_change():
     item(kind="goal_update", target="G1", milestones=[ms("M3", "x")], remove=["M3"]),   # only another goal's
 ])
 def test_goal_update_without_a_valid_change_is_dropped(bad):
-    assert parse(bad)[1] == []
+    assert parse(bad) == []
 
 
 def test_goal_update_does_not_reword_a_milestone_it_removes():
-    _, [p] = parse(item(kind="goal_update", target="G1", milestones=[ms("M1", "New")], remove=["M1"]))
+    [p] = parse(item(kind="goal_update", target="G1", milestones=[ms("M1", "New")], remove=["M1"]))
     assert p["payload"]["edit"] == [] and p["payload"]["remove"] == ["m1"]
 
 
 def test_at_most_four_proposals():
     many = [item(kind="goal_note", target="G1", note_kind="note", text=f"n{i}") for i in range(7)]
-    assert len(parse(*many)[1]) == 4
+    assert len(parse(*many)) == 4
 
 
 # ---------------------------------------------------------------- applying

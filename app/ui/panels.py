@@ -68,7 +68,7 @@ class SessionsPanel:
             if s["persistence"] == "session_only":
                 extras.append("Session only")
             if s["state"] == "ended":
-                extras.append("Review")
+                extras.append("Saving")
             if extras:
                 label += "  ·  " + ", ".join(extras)
             mark = "✓ " if s["id"] == current else "   "
@@ -152,7 +152,6 @@ class ProgressPanel:
             goals = self.ctl.goals_in_view()
             goal = goals[0] if goals else None
             entries = self.ctl.progress(goal["id"], limit=1) if goal else []
-            step = self.ctl.next_step()
             contexts = self.ctl.selected_contexts()
         except Exception:  # a read error gets its own panel, distinct from an empty result
             WrapLabel(self.body, text="Progress unavailable", style="Panel.Heading.TLabel").pack(fill="x",
@@ -180,8 +179,6 @@ class ProgressPanel:
                 note = ("Setback: " if e["kind"] == "setback" else "") + e["note"]
                 self._section("Latest note", entry_line(date.fromisoformat(e["entry_date"]), note,
                                                         date.today()))
-        if step:
-            self._section("Agreed next step", step["text"], icon="next-step")
 
     def _section(self, title, text, icon=None):
         t = self.theme

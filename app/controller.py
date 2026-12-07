@@ -1,10 +1,10 @@
 """Application controller: the only owner of the reflection databases.
 
 The UI sends typed intents (plain method calls) and renders plain text it gets back. Slow work
-(model replies, redaction, remote sends, draft summaries) runs on the single background worker; its
+(routing, model replies, remote sends, draft summaries) runs on the single background worker; its
 results come back through `Jobs.drain` on the UI thread and are announced with `Event`s to the listener.
 Contexts, goals and milestones are in `app/planning.py`; remote-assisted turns in `app/remote_chat.py`;
-requests in the chat to change goals and contexts in `app/actions_flow.py` (with `app/intent.py`).
+routing a message and dispatching the parts of its answer in `app/routing_flow.py` (with `app/router.py`).
 """
 import json
 import os
@@ -12,23 +12,23 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 
 from app import approaches, backup, db, deletion, export_data, export_format, goals_repo, memory_repo, prompts, safety
-from app import contexts_repo, providers
+from app import contexts_repo, dictation, providers, router, secret_store, session_commit, slack_dot
 from app import proposals as proposals_mod
 from app import sessions_repo as srepo
-from app.context import rank_memories, select_recent_turns, topic_words
+from app.context import select_recent_turns
 from app.domain import Depth, Feeling, SessionSettings
-from app.actions_flow import ActionsMixin
+from app.dictation_flow import DictationMixin
+from app.dot_flow import DotMixin, open_url
 from app.jobs import Jobs
 from app.planning import PlanningMixin
 from app.remote_chat import RemoteChatMixin
+from app.routing_flow import RoutingMixin
 from app.ollama_client import DEFAULT_URL, Cancelled, ModelError, OllamaClient
 from app.reply_text import ReplyError, looks_like_tool_request, sanitize_reply
-from app.review_parse import Proposal, ReviewParseError, parse_review
 from app.timefmt import session_title
 
 DEFAULT_MODEL = "qwen3.5:9b"
 CONTEXT_BUDGET_TOKENS = 2500
-MEMORY_LIMIT = 5
 PREF_DEFAULTS = {"theme": "light", "text_scale": "100", "storage_default": "saved", "model": DEFAULT_MODEL,
                  "sessions_hidden": "0", "progress_hidden": "0", "default_approach": approaches.DEFAULT_ID}
 
@@ -47,13 +47,13 @@ class Current:
     persistence: str
     settings: SessionSettings
     id: str | None = None
-    excluded: set = field(default_factory=set)   # memory items the user removed for the next turn
     route: str = "local"                          # local or remote (remote-assisted)
     context_ids: list = field(default_factory=list)   # reusable contexts selected for this session
 
 
-class Controller(PlanningMixin, RemoteChatMixin, ActionsMixin):
-    def __init__(self, data_dir, listener=None, client=None, adapters=None):
+class Controller(PlanningMixin, RemoteChatMixin, RoutingMixin, DotMixin, DictationMixin):
+    def __init__(self, data_dir, listener=None, client=None, adapters=None, slack=None, secrets=None,
+                 url_opener=None, audio=None, transcriber=None):
         os.makedirs(data_dir, exist_ok=True)
         self.data_dir = data_dir
         self.db_path = os.path.join(data_dir, "reflection.db")
@@ -68,9 +68,20 @@ class Controller(PlanningMixin, RemoteChatMixin, ActionsMixin):
         self.review_job = None
         self.adapter_factory = adapters or providers.adapter_for
         self.provider_status = {}     # provider ID -> Availability, filled by check_providers()
-        self.preparing = None         # cancel token while a private copy is being made
+        self.preparing = None         # cancel token while a remote turn is being routed
         self.prepared = None          # a remote turn waiting for the user's approval
-        self.redaction_cache = {}     # (provider, segment key, original text) -> redacted text, this session only
+        self.pending_commits = {}     # session-only chats: sid -> (revision, Draft) waiting to be saved
+        # Send to Dot (app/dot_flow.py): Slack client factory, Credential Manager, link opener, the send in progress
+        self.slack_factory = slack or slack_dot.SlackClient
+        self.secrets = secrets or secret_store.default_store()
+        self.url_opener = url_opener or open_url
+        self.dot_sending = set()      # dot_message card IDs being posted to Slack
+        # Dictation (app/dictation_flow.py): microphone layer, transcriber, the dictation in progress
+        self._audio_backend, self._audio_factory = None, audio or dictation.SoundDeviceBackend
+        self.transcriber_factory = transcriber or dictation.Transcriber
+        self._speech = None
+        self.speech_install = None
+        self.dictation = None
         self.current = self._blank_current()
 
     def _event(self, kind, session_id=None, data=None):
@@ -166,9 +177,15 @@ class Controller(PlanningMixin, RemoteChatMixin, ActionsMixin):
         self.current.route = "remote" if s.get("route") == "remote" and s.get("provider_state") != "blocked" else "local"
         return s
 
+    def audio(self):
+        """The microphone layer, created on first use (importing PortAudio costs startup time)."""
+        if self._audio_backend is None:
+            self._audio_backend = self._audio_factory()
+        return self._audio_backend
+
     def _leave_current(self):
+        self.cancel_dictation()                       # a transcript never lands in another session
         self.prepared = None
-        self.redaction_cache.clear()
         sid = self.current.id
         if sid and (self.pending is None or self.pending[0] != sid):
             if srepo.discard_if_empty(self.conn_for(sid), sid):
@@ -229,31 +246,6 @@ class Controller(PlanningMixin, RemoteChatMixin, ActionsMixin):
         srepo.rename_session(self.conn_for(session_id), session_id, title)
 
     # ------------------------------------------------------------------ context
-    def context_items(self, draft_text=""):
-        """The pinned goal and ranked approved memories proposed for the next turn, minus removals."""
-        items = []
-        goal = goals_repo.get_pinned_goal(self.store)
-        if goal and goal["status"] == "active":
-            items.append({"key": "goal:" + goal["id"], "type": "goal", "label": "Active goal",
-                          "text": goal["text"], "record": goal})
-        mems = [m for m in memory_repo.list_memories(self.store) if m["kind"] != "next_step"]
-        step = memory_repo.latest_next_step(self.store)
-        if step:
-            items.append({"key": "mem:" + step["id"], "type": "memory", "label": "Agreed next step",
-                          "text": step["text"], "record": step})
-        words = topic_words(draft_text + " " + " ".join(t["text"] for t in self.turns()[-4:]))
-        for m in rank_memories(mems, goal["id"] if goal else None, words, MEMORY_LIMIT):
-            items.append({"key": "mem:" + m["id"], "type": "memory",
-                          "label": prompts.KIND_LABELS.get(m["kind"], m["kind"]).capitalize(),
-                          "text": m["text"], "record": m})
-        return [i for i in items if i["key"] not in self.current.excluded]
-
-    def exclude_context(self, key):
-        self.current.excluded.add(key)
-
-    def restore_context(self):
-        self.current.excluded.clear()
-
     # ------------------------------------------------------------------ turns and replies
     def write_journal(self, text):
         """Saves an entry with no model reply (always available, also offline)."""
@@ -281,8 +273,7 @@ class Controller(PlanningMixin, RemoteChatMixin, ActionsMixin):
         tid = srepo.add_turn(conn, sid, "user", text, self.current.settings.to_json(), "pending")
         srepo.set_draft(conn, sid, "")
         danger = safety.danger_cue(text)
-        self._request_reply(sid, tid, self._request_inputs(text, sid, exclude_turn=tid))
-        self.current.excluded.clear()
+        self._request_reply(sid, tid)
         return {"turn_id": tid, "danger": danger}
 
     def retry(self, turn_id):
@@ -321,10 +312,10 @@ class Controller(PlanningMixin, RemoteChatMixin, ActionsMixin):
         if self.preparing:
             self.preparing.cancel()
 
-    def _request_reply(self, sid, tid, requests=None):
-        """`requests`: pipeline inputs when the message may ask to change goals or contexts (only for a newly
-        sent message, never a retry, so cards are made once). The pipeline runs first, in the same job, and
-        its cards are stored before the reply arrives."""
+    def _request_reply(self, sid, tid):
+        """The router decides first, in the same job, whether the message needs more than an answer (a message
+        for Dot, a change to goals). If it does, the local model answers in the router's format and the parts
+        are dispatched when it arrives (`_dispatch`); otherwise it answers in plain text."""
         conn = self.conn_for(sid)
         all_turns = srepo.list_turns(conn, sid)
         idx = next(i for i, t in enumerate(all_turns) if t["id"] == tid)
@@ -332,56 +323,64 @@ class Controller(PlanningMixin, RemoteChatMixin, ActionsMixin):
         selected, omitted = select_recent_turns(history, CONTEXT_BUDGET_TOKENS)
         user_text = all_turns[idx]["text"]
         settings = SessionSettings.from_json(all_turns[idx]["settings_json"])
-        ctx = self.context_items(user_text)
-        goal = next((i["record"] for i in ctx if i["type"] == "goal"), None)
-        step = next((i["text"] for i in ctx if i["label"] == "Agreed next step"), None)
-        mems = [i["record"] for i in ctx if i["type"] == "memory" and i["label"] != "Agreed next step"]
         flags = set()
         if safety.danger_cue(user_text):
             flags.add("danger")
         if safety.medical_request(user_text):
             flags.add("medical")
+        # Context is the selected contexts and the goals in view (those linked to them, or the pinned goal).
         contexts = self.selected_contexts()
-        goals = self.goal_details(self.goals_in_view(), notes=0) if contexts else ()
-        messages = prompts.chat_messages(settings, selected, mems, goal, step, flags, omitted, contexts, goals)
+        goals = self.goal_details(self.goals_in_view(), notes=0)
+        messages = prompts.chat_messages(settings, selected, flags=flags, omitted=omitted, contexts=contexts,
+                                         goals=goals)
         limits = prompts.reply_limits(settings)
         model = self.pref("model")
+        inputs = self._route_inputs(sid, exclude_turn=tid)
 
-        def work(token):
-            msgs = messages
-            if requests:
-                try:
-                    plan = self._run_pipeline(user_text, requests, token)
-                except Cancelled:
-                    raise
-                except Exception:          # a broken request step must never cost the user their reply
-                    plan = None
-                if plan is not None:
-                    self.jobs.post(self._store_cards, sid, tid, plan.cards)
-                    note = plan.reply_note()
-                    if note:
-                        msgs = [messages[0], {"role": "system", "content": note}] + messages[1:]
-            text, _ = self.client.chat(model, msgs, limits.num_predict, token)
-            if looks_like_tool_request(text):
-                raise ModelError("malformed", "the model asked to run a tool")
+        def clean(text):
             try:
-                clean = sanitize_reply(text, limits.max_chars)
+                text = sanitize_reply(text, limits.max_chars)
             except ReplyError as e:
                 if "danger" in flags:
                     return safety.SAFETY_FALLBACK
                 raise ModelError("malformed", "the model returned no text") from e
-            if safety.unsafe_medical_reply(clean):
-                return safety.MEDICAL_FALLBACK
-            return clean
+            return safety.MEDICAL_FALLBACK if safety.unsafe_medical_reply(text) else text
 
-        def done(reply):
+        def work(token):
+            r = self._route(user_text, inputs, token)
+            if not r.any():
+                text, _ = self.client.chat(model, messages, limits.num_predict, token)
+                if looks_like_tool_request(text):
+                    raise ModelError("malformed", "the model asked to run a tool")
+                return router.Output(clean(text), "", [], [])
+            task = router.task_text(r, with_guide=True)
+            if r.goals:
+                task += "\n\nLABELS FOR CHANGES (the user's goals, milestones and contexts)\n" + inputs["catalog"].text()
+            msgs = messages + [{"role": "system", "content": task + "\n\n" + router.FORMAT}]
+            raw, _ = self.client.chat(model, msgs, limits.num_predict + 500, token, json_schema=router.OUTPUT_SCHEMA)
+            try:
+                out = router.split(router.parse_json(raw), r, inputs["catalog"].labels)
+            except proposals_mod.ProposalError:
+                # The local model broke the format: answer in plain text instead. The user's quoted request still
+                # goes to Dot, and a change to goals becomes a notice (`router.split` fills both in).
+                text, _ = self.client.chat(model, messages, limits.num_predict, token)
+                if looks_like_tool_request(text):
+                    raise ModelError("malformed", "the model asked to run a tool")
+                out = router.split({"answer": clean(text), "dot": "", "proposals": []}, r, inputs["catalog"].labels)
+            out.answer = clean(out.answer)
+            if out.answer == safety.MEDICAL_FALLBACK:
+                out.proposals = []
+            return out
+
+        def done(out):
             self.pending = None
             c = self.conn_for(sid)
             if srepo.get_session(c, sid) is None:
                 return
-            srepo.add_turn(c, sid, "assistant", reply, all_turns[idx]["settings_json"], "reply")
+            reply_id = srepo.add_turn(c, sid, "assistant", out.answer, all_turns[idx]["settings_json"], "reply")
             srepo.set_turn_delivery(c, tid, "answered")
-            self.listener(Event("reply", sid, {"turn_id": tid}))
+            cards = self._dispatch(sid, reply_id, out)
+            self.listener(Event("reply", sid, {"turn_id": tid, "proposals": cards}))
 
         def failed(exc):
             self.pending = None
@@ -404,10 +403,11 @@ class Controller(PlanningMixin, RemoteChatMixin, ActionsMixin):
         token = self.jobs.submit(work, done, failed, cancelled)
         self.pending = (sid, tid, token)
 
-    # ------------------------------------------------------------------ end and review
+    # ------------------------------------------------------------------ end session: a commit
     def end_session(self, final_journal_text=""):
-        """Freezes the transcript and starts a local draft summary of what came after the last finished
-        review. Finishing that review commits it; the session can then be continued (continue_session)."""
+        """Pauses the transcript and has the local model write the commit for what came after the last one: a
+        detailed summary and the resolution for each context and goal. A saved session is committed as soon
+        as that is ready; a session-only one waits for save_pending_commit (its contexts live on disk)."""
         if self.pending is not None or self.preparing is not None:
             raise RuntimeError("settle the current reply first")
         if final_journal_text.strip():
@@ -423,138 +423,105 @@ class Controller(PlanningMixin, RemoteChatMixin, ActionsMixin):
         return revision
 
     def start_draft(self, sid, revision):
+        """Drafts the commit in the background. Emits review_ready ({"committed": bool}) or review_failed."""
         conn = self.conn_for(sid)
-        since = srepo.get_session(conn, sid)["committed_seq"]       # turns an earlier review already covered
+        since = srepo.get_session(conn, sid)["committed_seq"]       # turns an earlier commit already covered
         turns = [t for t in srepo.list_turns(conn, sid)
                  if t["seq"] > since and (t["role"] != "assistant" or t["delivery"] == "reply")]
         if not turns:
-            memory_repo.save_review_draft(conn, sid, revision, "", self._carry_chat_proposals(sid, []))
-            self.listener(Event("review_ready", sid, {"revision": revision}))
+            self._draft_ready(sid, revision, session_commit.Draft())
             return
-        goal = goals_repo.get_pinned_goal(self.store)
-        contexts = self.selected_contexts() if self.current.id == sid else []
-        ctx_labels = {f"C{i}": {"id": c["id"], "version": c["version"]} for i, c in enumerate(contexts, start=1)}
-        messages, labels = prompts.review_messages(turns[-60:], goal, contexts)
-        user_labels = {lab for lab, real in labels.items()
-                       if next(t for t in turns if t["id"] == real)["role"] in ("user", "journal")}
+        contexts = contexts_repo.list_contexts(self.store)
+        goals = self.goal_details(goals_repo.list_goals(self.store), notes=0)
+        for g in goals:
+            g["context_ids"] = goals_repo.goal_context_ids(self.store, g["goal"]["id"])
+        messages, labels = session_commit.commit_messages(turns, contexts, goals)
+        size = session_commit.request_size(messages)
         model = self.pref("model")
+        user_texts = [t["text"] for t in turns if t["role"] in ("user", "journal")]
 
         def work(token):
-            text, _ = self.client.chat(model, messages, 900, token, temperature=0.2, num_ctx=8192,
-                                       json_schema=prompts.REVIEW_SCHEMA, read_timeout=300)
-            summary, props = parse_review(text, set(labels), user_labels, ctx_labels)
-            mapped = [p.replace(source_turn_ids=tuple(labels[s] for s in p.source_turn_ids)) for p in props]
-            return summary, mapped
-
-        def done(result):
-            self.review_job = None
-            summary, props = result
-            goal_now = goals_repo.get_pinned_goal(self.store)
-            props = [p.replace(goal_id=goal_now["id"]) if p.kind in ("progress", "setback") and goal_now else p
-                     for p in props]
-            memory_repo.save_review_draft(self.conn_for(sid), sid, revision, summary,
-                                          self._carry_chat_proposals(sid, props))
-            self.listener(Event("review_ready", sid, {"revision": revision}))
+            text, _ = self.client.chat(model, messages, size["num_predict"], token, temperature=0.2,
+                                       num_ctx=size["num_ctx"], json_schema=session_commit.COMMIT_SCHEMA,
+                                       read_timeout=600)
+            draft = session_commit.parse_commit(text, labels)
+            return session_commit.add_reported_milestones(draft, user_texts, goals)
 
         def failed(exc):
             self.review_job = None
             code = exc.code if isinstance(exc, ModelError) else (
-                "malformed" if isinstance(exc, ReviewParseError) else "failed")
+                "malformed" if isinstance(exc, session_commit.CommitParseError) else "failed")
             self.listener(Event("review_failed", sid, {"revision": revision, "code": code}))
 
         def cancelled():
             self.review_job = None
             self.listener(Event("review_failed", sid, {"revision": revision, "code": "stopped"}))
 
+        def done(draft):
+            self.review_job = None
+            self._draft_ready(sid, revision, draft)
+
         self.review_job = self.jobs.submit(work, done, failed, cancelled)
 
-    def write_summary_myself(self, sid, revision):
-        memory_repo.save_review_draft(self.conn_for(sid), sid, revision, "", self._carry_chat_proposals(sid, []))
+    def _draft_ready(self, sid, revision, draft):
+        s = self.session(sid)
+        if s is None or s["state"] != "ended" or s["revision"] != revision:
+            return                                          # returned to the chat or deleted meanwhile
+        if s["persistence"] == "session_only":
+            self.pending_commits[sid] = (revision, draft)
+            self.listener(Event("review_ready", sid, {"revision": revision, "committed": False}))
+            return
+        try:
+            self._commit(sid, revision, draft)
+        except Exception as e:  # noqa: BLE001 - shown on the summary page; the session stays ended
+            self.listener(Event("review_failed", sid, {"revision": revision, "code": "failed", "message": str(e)}))
+            return
+        self.listener(Event("review_ready", sid, {"revision": revision, "committed": True}))
 
-    def _carry_chat_proposals(self, sid, props):
-        """Suggestions from the chat that are still open join the review, where context updates are decided."""
-        conn = self.conn_for(sid)
-        carried = []
-        for row in proposals_mod.list_chat_proposals(conn, sid, ("pending", "in_review")):
-            if row["kind"] in proposals_mod.CARD_KINDS:      # a notice or an unanswered choice isn't a change
-                proposals_mod.update_chat_proposal(conn, row["id"], status="dismissed")
-                continue
-            text = self.describe_proposal(row)["detail"] if row["kind"] != "goal_new" else row["payload"]["title"]
-            carried.append(Proposal(id=row["id"], kind=row["kind"], text=text[:300] or row["kind"],
-                                    source_turn_ids=(row["turn_id"],) if row["turn_id"] else (),
-                                    origin="model_inference", data=json.dumps(row["payload"])))
-            proposals_mod.update_chat_proposal(conn, row["id"], status="in_review")
-        return list(props) + carried
+    def _commit(self, sid, revision, draft):
+        self.pending_commits.pop(sid, None)
+        return session_commit.apply(self.store, self.conn_for(sid), sid, revision, draft, date.today().isoformat())
 
-    def rebase_proposal(self, sid, proposal_id):
-        """After the user has seen the current version of a context, lets an update apply to it."""
-        draft = self.review_draft(sid)
-        props = []
-        for p in draft["proposals"]:
-            if p.id == proposal_id and p.kind == "context_update":
-                payload = p.payload
-                ctx = self.context(payload["context_id"])
-                if ctx is None:
-                    raise ValueError("this context was deleted")
-                if payload["change"] == "replace" and ctx["body"].count(payload["replaces"]) != 1:
-                    payload = {**payload, "change": "append"}       # the passage is gone: offer it as an addition
-                p = p.replace(data=json.dumps({**payload, "base_version": ctx["version"]}))
-            props.append(p)
-        self.save_review(sid, draft["summary"], props)
-        return props
+    def pending_commit(self, sid=None):
+        """For a session-only chat: the draft waiting for Save to this device, or None."""
+        entry = self.pending_commits.get(sid or self.current.id)
+        return entry[1] if entry else None
 
-    def review_draft(self, sid=None):
+    def save_pending_commit(self, sid):
+        revision, draft = self.pending_commits[sid]
+        return self._commit(sid, revision, draft)
+
+    def write_summary_myself(self, sid, summary):
+        """Commits the user's own summary, with no changes to contexts or goals."""
+        return self._commit(sid, self.session(sid)["revision"], session_commit.Draft(summary=summary.strip()))
+
+    def close_without_summary(self, sid):
+        """Ends the session with no summary and no changes to contexts or goals."""
+        return self._commit(sid, self.session(sid)["revision"], session_commit.Draft())
+
+    def last_commit(self, sid=None):
         sid = sid or self.current.id
-        s = self.session(sid)
-        if s is None:
-            return None
-        return memory_repo.get_review_draft(self.conn_for(sid), sid, s["revision"])
+        return session_commit.latest(self.conn_for(sid), sid) if sid else None
 
-    def save_review(self, sid, summary, proposals):
-        s = self.session(sid)
-        memory_repo.save_review_draft(self.conn_for(sid), sid, s["revision"], summary, proposals)
-
-    def finish_review(self, sid, summary, proposals):
-        s = self.session(sid)
-        conn = self.conn_for(sid)
-        memory_repo.save_review_draft(conn, sid, s["revision"], summary, proposals)
-        result = memory_repo.commit_review(self.store, conn, sid, s["revision"], summary, proposals,
-                                           date.today().isoformat())
-        self._settle_chat_proposals(sid, {p.id: p.decision for p in proposals})
-        return result
-
-    def _settle_chat_proposals(self, sid, decisions):
-        conn = self.conn_for(sid)
-        for row in proposals_mod.list_chat_proposals(conn, sid, ("pending", "in_review")):
-            status = "accepted" if decisions.get(row["id"]) == "approved" else "dismissed"
-            proposals_mod.update_chat_proposal(conn, row["id"], status=status)
-
-    def close_without_review(self, sid):
-        """Closes the session with no summary and no memory."""
-        s = self.session(sid)
-        conn = self.conn_for(sid)
-        memory_repo.save_review_draft(conn, sid, s["revision"], "", [])
-        result = memory_repo.commit_review(self.store, conn, sid, s["revision"], "", [], date.today().isoformat())
-        self._settle_chat_proposals(sid, {})
-        return result
+    def undo_commit(self, sid):
+        """Reverses the latest commit's changes to contexts and goals (see session_commit.undo)."""
+        return session_commit.undo(self.store, self.conn_for(sid), sid)
 
     def return_to_chat(self, sid):
-        """Reopens an ended session; the old draft is superseded and a new revision starts."""
+        """Leaves an ended session that hasn't been committed yet; a new revision starts."""
         conn = self.conn_for(sid)
         if srepo.get_session(conn, sid)["state"] != "ended":
             raise ValueError("only an ended session can return to the chat")
         if self.review_job:
             self.review_job.cancel()
-        memory_repo.supersede_drafts(conn, sid)
-        for row in proposals_mod.list_chat_proposals(conn, sid, ("in_review",)):
-            proposals_mod.update_chat_proposal(conn, row["id"], status="pending")
+        self.pending_commits.pop(sid, None)
         srepo.set_state(conn, sid, "open")
         srepo.bump_revision(conn, sid)
 
     def continue_session(self, sid):
-        """Opens a reviewed session for more conversation. What the earlier review saved stays saved, the
-        remote provider conversation is kept (the next remote send resumes it), and the next End session
-        reviews only the turns that come after this point."""
+        """Opens a committed session for more conversation. What the commit saved stays saved, the remote
+        provider conversation is kept (the next remote send resumes it), and the next End session covers only
+        the turns that come after this point."""
         conn = self.conn_for(sid)
         s = srepo.get_session(conn, sid)
         if s is None or s["state"] != "reviewed":
@@ -562,15 +529,11 @@ class Controller(PlanningMixin, RemoteChatMixin, ActionsMixin):
         srepo.set_state(conn, sid, "open")
         srepo.bump_revision(conn, sid)
 
-    # ------------------------------------------------------------------ approved memory
+    # ------------------------------------------------------------------ memory from earlier versions
+    # Approved memory came from the item-by-item review of 0.1 and early 0.2. It is no longer used as context
+    # or created, but stays viewable, deletable and exportable.
     def memories(self):
         return memory_repo.list_memories(self.store)
-
-    def next_step(self):
-        return memory_repo.latest_next_step(self.store)
-
-    def set_next_step(self, text):
-        return memory_repo.add_memory(self.store, "next_step", text, "user_entry")
 
     def edit_memory(self, memory_id, text):
         memory_repo.update_memory_text(self.store, memory_id, text)
@@ -614,6 +577,7 @@ class Controller(PlanningMixin, RemoteChatMixin, ActionsMixin):
         return bool(srepo.list_sessions(self.mem))
 
     def shutdown(self):
+        self.cancel_dictation()
         tokens = [t for t in (self.pending[2] if self.pending else None, self.review_job, self.preparing) if t]
         self.jobs.shutdown(tokens)
         self._leave_current()

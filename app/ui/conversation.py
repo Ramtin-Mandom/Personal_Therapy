@@ -6,7 +6,7 @@ from app import approaches, providers, safety
 from app.domain import Depth, Feeling
 from app.ui import remote_preview
 from app.ui.layout import composer_lines
-from app.ui.widgets import WrapLabel
+from app.ui.widgets import Tooltip, WrapLabel
 
 MAX_COLUMN = 720
 STORAGE_LABELS = {"saved": "Saved on device", "session_only": "Session only"}
@@ -100,6 +100,15 @@ class ConversationPage:
         self.tags = t.frame(self.ctx_row)
         self.tags.pack(side="left", fill="x", expand=True, padx=(t.s(6), t.s(6)))
 
+        # Dictation bar: shown only while recording or transcribing, above the input it writes into.
+        self.dictation_bar = t.frame(self.composer_col, "panel")
+        self.dictation_lbl = ttk.Label(self.dictation_bar, style="Panel.TLabel")
+        self.dictation_lbl.pack(side="left", padx=t.s(10), pady=t.s(6))
+        ttk.Button(self.dictation_bar, text="Cancel", style="Panel.Link.TButton",
+                   command=self.cancel_dictation).pack(side="right", padx=t.s(6))
+        self._dictation_job = None
+        self._dictation_id = None
+
         self.input = tk.Text(self.composer_col, height=2, wrap="word", undo=True, relief="flat",
                              highlightthickness=1, bd=0, padx=t.s(10), pady=t.s(8), font=t.fonts["body"])
         t.paint(self.input, bg="background", fg="text", insertbackground="text", highlightbackground="border",
@@ -129,6 +138,11 @@ class ConversationPage:
         self.send_btn.pack(side="right")
         self.journal_btn = ttk.Button(actions, text="Write without a reply", command=self.write_journal)
         self.journal_btn.pack(side="right", padx=(0, t.s(8)))
+        # An icon-only button; its text stays the accessible name and shows as a tooltip.
+        self.mic_btn = ttk.Button(actions, text="Dictate", compound="image", command=self.toggle_dictation)
+        t.use_image(self.mic_btn, "mic")
+        self.mic_btn.pack(side="right", padx=(0, t.s(8)))
+        Tooltip(self.mic_btn)
         self.status_lbl = WrapLabel(self.composer_col, style="Muted.TLabel")
         self.status_lbl.pack(fill="x", pady=(t.s(6), 0))
 
@@ -223,18 +237,9 @@ class ConversationPage:
         m.add_command(label="New context…", command=self._new_context)
         m.add_command(label="Manage contexts…", command=lambda: self.app.show_page("contexts"))
         m.add_separator()
-        m.add_command(label="Also offered from approved memory", state="disabled")
-        items = self.ctl.context_items(self.input.get("1.0", "end-1c"))
-        if not items and not self.ctl.current.excluded:
-            m.add_command(label="No approved goal or memory yet", state="disabled")
-        for item in items:
-            text = item["text"] if len(item["text"]) < 70 else item["text"][:67] + "…"
-            m.add_command(label=f"✓ {item['label']}: {text}   (remove for this turn)",
-                          command=lambda k=item["key"]: self._exclude(k))
-        if self.ctl.current.excluded:
-            m.add_separator()
-            m.add_command(label=f"Restore {len(self.ctl.current.excluded)} removed item(s)",
-                          command=self._restore_context)
+        goals = self.ctl.goals_in_view()
+        m.add_command(label="Goals in context: " + (", ".join(g["text"] for g in goals[:3]) or "none")
+                      + (f" and {len(goals) - 3} more" if len(goals) > 3 else ""), state="disabled")
 
     def _toggle_context(self, cid, on):
         (self.ctl.select_context if on else self.ctl.unselect_context)(cid)
@@ -284,7 +289,7 @@ class ConversationPage:
                           variable=self.route_var, command=lambda: self._set_route("local"))
         spec = providers.spec(self.ctl.session_provider_id())
         reason = self.ctl.remote_block_reason()
-        label = f"Remote-assisted: a redacted copy you review goes to {spec.label}" if spec else \
+        label = f"Remote-assisted: a request you review goes to {spec.label}" if spec else \
             "Remote-assisted (choose a provider in Settings)"
         m.add_radiobutton(label=label, value="remote", variable=self.route_var, command=lambda: self._set_route("remote"),
                           state="disabled" if reason else "normal")
@@ -306,21 +311,15 @@ class ConversationPage:
         self.route_btn.configure(text=self._route_label())
         if not self.ctl.turns():
             self.render_transcript()
-        self.app.announce("Remote-assisted: you'll review a redacted copy before anything is sent"
+        self.app.announce("Remote-assisted: you'll review the request before anything is sent"
                           if route == "remote" else "Local only: nothing leaves this computer")
-
-    def _exclude(self, key):
-        self.ctl.exclude_context(key)
-        self.refresh_context_count()
-        self.app.announce("Removed from context for this turn")
-
-    def _restore_context(self):
-        self.ctl.restore_context()
-        self.refresh_context_count()
 
     # ================================================================ refresh
     def refresh(self, keep_input=False):
         """Rebuilds the page for the controller's current session."""
+        if self.ctl.dictation_state() is None and self._dictation_id is not None:
+            self._dictation_id = None
+        self._show_dictation()
         ctl, cur = self.ctl, self.ctl.current
         s = ctl.session()
         self.title_lbl.configure(text=s["title"] if s else "New session")
@@ -342,12 +341,12 @@ class ConversationPage:
             self.feeling_btn.master.pack_forget()
             self.ended_bar.pack(fill="x", before=self.status_lbl)
             if s["state"] == "reviewed":
-                self.ended_lbl.configure(text="This session is saved. Continue it to keep talking; what you "
-                                              "approved stays saved.")
+                self.ended_lbl.configure(text="This session is saved. Continue it to keep talking; what was "
+                                              "saved stays saved.")
                 self.continue_btn.pack(side="right", pady=self.theme.s(8))
             else:
-                self.ended_lbl.configure(text="This session has ended and is waiting for its review. The "
-                                              "transcript is read-only until then.")
+                self.ended_lbl.configure(text="This session has ended and is being saved. The transcript is "
+                                              "read-only until then.")
                 self.continue_btn.pack_forget()
         else:
             self.ended_bar.pack_forget()
@@ -374,7 +373,7 @@ class ConversationPage:
             self.feeling_btn.configure(text=f"Feeling: {f.label}", image=self.theme.image(f.value))
 
     def refresh_context_count(self):
-        n = len(self.ctl.context_items(self.input.get("1.0", "end-1c"))) + len(self.ctl.selected_contexts())
+        n = len(self.ctl.selected_contexts())
         self.ctx_btn.configure(text=f"Context ({n})")
         self._render_tags()
         self.route_btn.configure(text=self._route_label())
@@ -386,7 +385,7 @@ class ConversationPage:
             self.send_btn.configure(text="Stop", style="TButton")
             self.theme.use_image(self.send_btn, "stop")
             if preparing:
-                text = "Preparing a private copy on this computer…"
+                text = "Reading your message on this computer…"
             elif self.ctl.turns() and self.ctl.turns()[-1]["route"] == "remote":
                 text = f"Waiting for {self._route_label().split(' · ')[-1]}…"
             else:
@@ -428,14 +427,15 @@ class ConversationPage:
         pending_tid = self.ctl.pending[1] if self.ctl.pending and self.ctl.pending[0] == self.ctl.current.id \
             else None
         proposals_by_turn = {}
-        for p in self.ctl.chat_proposals(statuses=("pending",)):
-            proposals_by_turn.setdefault(p["turn_id"], []).append(p)
+        for p in self.ctl.chat_proposals(statuses=("pending", "accepted")):
+            if p["status"] == "pending" or p["kind"] == "dot_message":     # a sent message for Dot stays shown
+                proposals_by_turn.setdefault(p["turn_id"], []).append(p)
         for t in turns:
             txt.mark_set(f"turn-{t['id']}", "end-1c")
             txt.mark_gravity(f"turn-{t['id']}", "left")
             remote = t["route"] == "remote"
             if t["role"] == "user":
-                txt.insert("end", "You · sent as a redacted copy\n" if remote else "You\n", "speaker")
+                txt.insert("end", "You · remote-assisted\n" if remote else "You\n", "speaker")
                 txt.insert("end", t["text"] + "\n", ("you", f"t-{t['id']}"))
                 if t["id"] == pending_tid:
                     txt.insert("end", "Preparing reply…\n", "status")
@@ -490,9 +490,9 @@ class ConversationPage:
             intro = ("Choose a feeling below, then write. The local model is not available right now, "
                      "so you can write without a reply and come back later.")
         elif self.ctl.current.route == "remote":
-            intro = ("Choose a feeling below and write whatever is on your mind. Remote-assisted: the model on this "
-                     "computer first removes names and details, you review that copy, and only then is it sent to "
-                     f"{self._route_label().split(' · ')[-1]}. Your own words stay on this device.")
+            intro = ("Choose a feeling below and write whatever is on your mind. Remote-assisted: you review the "
+                     f"request, then it is sent to {self._route_label().split(' · ')[-1]} as you wrote it. Ask for "
+                     "something to go to Dot or to change a goal, and the answer brings that too.")
         else:
             intro = ("Choose a feeling below and write whatever is on your mind. Replies are made by a model "
                      "on this computer. Nothing leaves your device.")
@@ -517,12 +517,18 @@ class ConversationPage:
             ttk.Label(card, text="Why: " + p["payload"]["reason"], style="Panel.Muted.TLabel",
                       wraplength=width - t.s(24), justify="left").pack(anchor="w", padx=t.s(12))
         row = t.frame(card, "panel")
+        if kind == "dot_message":
+            self._dot_status(card, p, width)
         row.pack(fill="x", padx=t.s(12), pady=t.s(8))
-        if kind in ("notice", "choose", "goal_status", "goal_complete", "goal_delete"):
+        if kind == "dot_message":
+            self._dot_buttons(row, p)
+        elif kind in ("notice", "choose", "goal_status", "goal_complete", "goal_delete"):
             self._request_buttons(row, p, info)
         elif kind == "context_update":
-            ttk.Label(row, text="You'll decide this in the session review.", style="Panel.Muted.TLabel").pack(
-                side="left")
+            add = ttk.Button(row, text="Add to context", style="Accent.TButton", command=lambda: self._accept(pid))
+            add.pack(side="left")
+            if info["stale"]:
+                add.state(["disabled"])
         elif kind == "goal_new":
             ttk.Button(row, text="Accept", style="Accent.TButton", command=lambda: self._accept(pid)).pack(side="left")
             ttk.Button(row, text="Adjust…", command=lambda: self._adjust_goal(p)).pack(side="left", padx=(t.s(6), 0))
@@ -545,7 +551,7 @@ class ConversationPage:
         else:
             ttk.Button(row, text="Save note", style="Accent.TButton", command=lambda: self._accept(pid)).pack(side="left")
             ttk.Button(row, text="Edit…", command=lambda: self._edit_note(p)).pack(side="left", padx=(t.s(6), 0))
-        if kind not in ("notice", "choose"):
+        if kind not in ("notice", "choose", "dot_message"):
             dismiss = "Not yet" if kind == "milestone_status" and p["payload"]["status"] == "met" else (
                 "Cancel" if requested else "Dismiss")
             ttk.Button(row, text=dismiss, command=lambda: self._dismiss(pid)).pack(side="left", padx=(t.s(6), 0))
@@ -554,17 +560,11 @@ class ConversationPage:
         self._turn_buttons.append(card)
 
     def _request_buttons(self, row, p, info):
-        """Buttons for cards made from the user's own requests: a notice, a choice, or a goal action."""
-        t, pid, kind = self.theme, p["id"], p["kind"]
-        if kind == "notice":
+        """Buttons for cards made from the user's own requests: a notice or a goal action. (A "choose" card is
+        from an earlier version, which asked which goal was meant; it can only be closed now.)"""
+        pid, kind = p["id"], p["kind"]
+        if kind in ("notice", "choose"):
             ttk.Button(row, text="OK", command=lambda: self._acknowledge(pid)).pack(side="left")
-            return
-        if kind == "choose":
-            for opt in p["payload"]["options"]:
-                ttk.Button(row, text=opt["name"], command=lambda o=opt["id"]: self._choose(pid, o)).pack(
-                    side="left", padx=(0, t.s(6)))
-            ttk.Button(row, text="None of these", style="Panel.Link.TButton",
-                       command=lambda: self._acknowledge(pid)).pack(side="left")
             return
         if kind == "goal_delete":
             label, command = "Delete goal…", lambda: self._confirm_delete(p, info)
@@ -578,6 +578,94 @@ class ConversationPage:
         if info["stale"]:
             button.state(["disabled"])
 
+    # ---------------------------------------------------------------- messages for Dot
+    DOT_STATUS = {
+        "sending": "Sending to Dot…",
+        "sent": "✓ Sent to Dot. Slack confirmed it.",
+        "unknown": "Delivery unknown: Slack didn't confirm. Check your DM with Dot before sending it again.",
+        "handoff": "Slack doesn't allow sending automatically here. Copy the text and paste it in your DM with "
+                   "Dot.",
+        "not_sent": "Not sent.",
+    }
+
+    def _dot_status(self, card, p, width):
+        t = self.theme
+        state = self.ctl.dot_card_state(p)
+        lines = []
+        if state:
+            lines.append(self.DOT_STATUS[state] + (f" {p['payload']['message']}" if state == "not_sent"
+                                                   and p["payload"].get("message") else ""))
+        elif self.ctl.dot_destination() is None:
+            lines.append("Not sent: Send to Dot isn't set up yet. Set it up in Settings, then send it from here.")
+        if p["payload"].get("from_request"):
+            lines.append("The answer didn't include a message for Dot, so your own words are used.")
+        for line in lines:
+            ttk.Label(card, text=line, style="Panel.Muted.TLabel", wraplength=width - t.s(24),
+                      justify="left").pack(anchor="w", padx=t.s(12), pady=(t.s(4), 0))
+
+    def _dot_buttons(self, row, p):
+        t, pid = self.theme, p["id"]
+        state = self.ctl.dot_card_state(p)
+        if state == "sending":
+            return
+        if state in ("sent", "unknown", "handoff"):
+            if state == "handoff":
+                ttk.Button(row, text="Copy and open Slack", style="Accent.TButton",
+                           command=lambda: self._dot_handoff(p)).pack(side="left")
+            else:
+                ttk.Button(row, text="Open in Slack", command=self._open_dot).pack(side="left")
+            if state == "unknown":
+                ttk.Button(row, text="Send again…", command=lambda: self._send_dot(pid, again=True)).pack(
+                    side="left", padx=(t.s(6), 0))
+            return
+        if self.ctl.dot_destination() is None:
+            ttk.Button(row, text="Set up Send to Dot", style="Accent.TButton",
+                       command=lambda: self.app.show_page("settings")).pack(side="left")
+        else:
+            ttk.Button(row, text="Try again" if state == "not_sent" else "Send to Dot", style="Accent.TButton",
+                       command=lambda: self._send_dot(pid)).pack(side="left")
+        ttk.Button(row, text="Edit…", command=lambda: self._edit_dot(p)).pack(side="left", padx=(t.s(6), 0))
+        ttk.Button(row, text="Dismiss", command=lambda: self._dismiss(pid)).pack(side="left", padx=(t.s(6), 0))
+
+    def _send_dot(self, pid, again=False):
+        from tkinter import messagebox
+        if again and not messagebox.askyesno(
+                "Send again?", "Slack didn't confirm the first send, so it may already be in your DM with Dot. "
+                "Check Slack first. Send it again anyway?", parent=self.frame):
+            return
+        try:
+            outcome = self.ctl.send_dot_card(pid, again=again)
+        except (ValueError, RuntimeError) as e:
+            self.app.announce(str(e))
+            return
+        self.app.announce("Sending to Dot…" if outcome == "sending" else "Copy the text and paste it in Slack")
+        self.render_transcript()
+
+    def _edit_dot(self, p):
+        from tkinter import simpledialog
+        text = simpledialog.askstring("Message for Dot", "Exactly this text will be sent to Dot:",
+                                      initialvalue=p["payload"]["text"], parent=self.frame)
+        if text is None:
+            return
+        try:
+            self.ctl.edit_dot_card(p["id"], text)
+        except ValueError as e:
+            self.app.announce(str(e))
+            return
+        self.render_transcript()
+
+    def _dot_handoff(self, p):
+        self.frame.clipboard_clear()
+        self.frame.clipboard_append(p["payload"]["text"])
+        self._open_dot()
+        self.app.announce("The text is on the clipboard. Paste it in your DM with Dot and send it there.")
+
+    def _open_dot(self):
+        try:
+            self.ctl.open_dot_conversation()
+        except (ValueError, OSError) as e:
+            self.app.announce(f"Slack couldn't be opened: {e}")
+
     def _confirm_delete(self, p, info):
         from tkinter import messagebox
         if messagebox.askyesno("Delete goal", f"{info['title']}?\n\n{info['detail']}", parent=self.frame):
@@ -585,16 +673,6 @@ class ConversationPage:
 
     def _acknowledge(self, pid):
         self.ctl.acknowledge(pid)
-        self.render_transcript()
-
-    def _choose(self, pid, option_id):
-        try:
-            result = self.ctl.choose_option(pid, option_id)
-        except ValueError as e:
-            self.app.announce(str(e))
-            return
-        self.app.announce("Drafting the change…" if result["drafting"] else "Check the change, then confirm it")
-        self.app.pump()
         self.render_transcript()
 
     def _accept(self, pid, payload=None):
@@ -720,6 +798,105 @@ class ConversationPage:
         if int(self.input.cget("height")) != want:
             self.input.configure(height=want)
 
+    # ================================================================ dictation
+    def toggle_dictation(self):
+        state = self.ctl.dictation_state()
+        if state == "recording":
+            self.stop_dictation()
+        elif state is None:
+            self.start_dictation()
+
+    def start_dictation(self):
+        from app.dictation import DictationError
+        try:
+            self._dictation_id = self.ctl.start_dictation()
+        except DictationError as e:
+            self.app.announce(str(e))
+            if "Settings" in str(e):
+                self.app.show_page("settings")
+            return
+        except RuntimeError as e:
+            self.app.announce(str(e))
+            return
+        self.app.announce("Recording. Click Stop when you're done; nothing is sent.")
+        self._show_dictation()
+
+    def stop_dictation(self):
+        if self.ctl.dictation_state() != "recording":
+            return
+        # The transcript goes where the cursor is now; the mark moves with edits made while transcribing.
+        self.input.mark_set("dictation", "insert")
+        self.input.mark_gravity("dictation", "left")
+        self.ctl.stop_dictation()
+        self._show_dictation()
+        self.app.pump()
+
+    def cancel_dictation(self):
+        self.ctl.cancel_dictation()
+        self._dictation_id = None
+        self._show_dictation()
+        self.app.announce("Dictation cancelled. Your draft is unchanged.")
+
+    def _show_dictation(self):
+        if self._dictation_job:
+            self.frame.after_cancel(self._dictation_job)
+            self._dictation_job = None
+        state = self.ctl.dictation_state()
+        if state is None:
+            self.dictation_bar.pack_forget()
+            self.mic_btn.configure(text="Dictate")
+            self.theme.use_image(self.mic_btn, "mic")
+            self.mic_btn.state(["!disabled"])
+            return
+        if not self.dictation_bar.winfo_manager() and self.input.winfo_manager():
+            self.dictation_bar.pack(fill="x", before=self.input, pady=(self.theme.s(6), 0))
+        if state == "recording":
+            secs = int(self.ctl.dictation_elapsed())
+            self.dictation_lbl.configure(text=f"● Recording {secs // 60}:{secs % 60:02d} · nothing is sent")
+            self.mic_btn.configure(text="Stop dictation")
+            self.theme.use_image(self.mic_btn, "stop")
+            self.mic_btn.state(["!disabled"])
+            if self.ctl.dictation_full():
+                self.app.announce("The recording reached five minutes and stopped.")
+                self.stop_dictation()
+                return
+            self._dictation_job = self.frame.after(250, self._show_dictation)
+        else:
+            self.dictation_lbl.configure(text="Transcribing on this computer… you can keep editing")
+            self.mic_btn.configure(text="Transcribing…")
+            self.theme.use_image(self.mic_btn, "mic")
+            self.mic_btn.state(["disabled"])
+
+    def on_dictation_done(self, event):
+        """Inserts the transcript at the saved cursor position, keeping everything else in the draft."""
+        if event.data.get("id") != self._dictation_id:
+            return
+        self._dictation_id = None
+        self._show_dictation()
+        text = event.data.get("text", "").strip()
+        if not text:
+            self.app.announce("No speech was recognised. Your draft is unchanged.")
+            return
+        at = "dictation" if "dictation" in self.input.mark_names() else "insert"
+        before = self.input.get(f"{at} -1c", at)
+        after = self.input.get(at, f"{at} +1c")
+        if before and not before.isspace():
+            text = " " + text
+        if after and not after.isspace() and after not in ".,;:!?)":
+            text = text + " "
+        self.input.insert(at, text)
+        self.input.mark_set("insert", f"{at} + {len(text)}c")
+        self.input.see("insert")
+        self.input.focus_set()
+        self.app.announce("Dictation added to your draft. Edit it, then press Send when you're ready.")
+
+    def on_dictation_failed(self, event):
+        if event.data.get("id") != self._dictation_id:
+            return
+        self._dictation_id = None
+        self._show_dictation()
+        self.app.announce(event.data.get("message", "Dictation failed. Your draft is unchanged."))
+
     def _enter_send(self, _event):
         """Enter sends. While a reply is being prepared it does nothing, so a stray Enter never stops it
         (the Stop button does that)."""
@@ -791,10 +968,8 @@ class ConversationPage:
                               "a reply.")
             self.feeling_btn.focus_set()
             return
-        if self.ctl.model_status in ("unavailable", "model_missing"):
-            self.app.announce(STATUS_TEXT[self.ctl.model_status] + (
-                " Remote-assisted chat also needs it to prepare the private copy."
-                if self.ctl.current.route == "remote" else ""))
+        if self.ctl.model_status in ("unavailable", "model_missing") and self.ctl.current.route != "remote":
+            self.app.announce(STATUS_TEXT[self.ctl.model_status])
             return
         if self.ctl.current.route == "remote":
             try:

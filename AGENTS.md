@@ -4,7 +4,7 @@ These rules apply across the local-first reflection app repository. Read the rel
 
 ## Project at a glance
 
-- **Status:** 0.2 in progress. Local chat via Ollama, both storage modes, session settings with ten guided reflection approaches, reusable contexts, goals with milestones and Achievements, end-of-session review with approved memory, help card, export, backup, restore and scoped deletion work. Remote-assisted chat runs through the installed Claude Code and Codex clients after local redaction and a reviewed preview. Requests in the chat ("I booked the exam", "pause that goal") become changes the user confirms (`app/intent.py`). Schedule Maxing is not connected yet (see `roadmap.md`).
+- **Status:** 0.2 in progress. Local chat via Ollama, both storage modes, session settings with ten guided reflection approaches, reusable contexts, goals with milestones and Achievements, End session as a commit to contexts and goals (with undo), help card, export, backup, restore and scoped deletion work. Remote-assisted chat runs through the installed Claude Code and Codex clients after a reviewed preview (no redaction). The local model routes every message (`app/router.py`, `app/routing_flow.py`): the answering model writes the answer, a message for Dot and goal changes in one JSON format, and the app splits it. Goal changes become cards the user confirms; the message for Dot is sent to their Slack DM with Dot right away (`app/dot_flow.py`, `app/slack_dot.py`); local voice dictation fills the composer (`app/dictation.py`). Schedule Maxing is not connected yet (see `roadmap.md`).
 - **Stack:** a Windows desktop app in Python 3.12 with Tk/ttk and SQLite, packaged with PyInstaller (see `architecture.md` and `decision.md`). Code lives in `app/` (UI in `app/ui/`), tests in `tests/`.
 - **Boundaries:** the UI renders plain text and sends typed intents to an application controller. Only the controller owns the reflection database. A background worker runs slow operations and posts results to the UI thread. Model runners and the scheduler client stay outside each other and outside the UI.
 - **Schedule Maxing** is the user's separate scheduling app, local or hosted. This app reaches it only through its HTTP API, read-only in the first release. It never opens or inspects Schedule Maxing's database.
@@ -13,7 +13,7 @@ These rules apply across the local-first reflection app repository. Read the rel
 
 Run from the repository root in PowerShell.
 
-- Set up: `py -3.12 -m venv .venv` then `.venv\Scripts\python -m pip install pytest pyinstaller pillow`
+- Set up: `py -3.12 -m venv .venv` then `.venv\Scripts\python -m pip install pytest pyinstaller pillow sounddevice faster-whisper`
 - One test file: `.venv\Scripts\python -m pytest tests\test_context.py -q`
 - Unit tests: `.venv\Scripts\python -m pytest -q -m "not integration"`
 - Integration tests: `.venv\Scripts\python -m pytest -q -m integration`
@@ -45,8 +45,8 @@ Run from the repository root in PowerShell.
 
 ## Private data and integrations
 
-- Use synthetic data in fixtures, examples, and diagnostics. Keep real sessions, memory, credentials, databases, exports and unredacted outbound prompts out of Git and logs.
-- Preserve local-only behavior and explicit choice before sending private context to a remote provider. Keep memory approval and Schedule Maxing write approval in the app. Use supported Schedule Maxing interfaces and leave its database under its control.
+- Use synthetic data in fixtures, examples, and diagnostics. Keep real sessions, memory, credentials, databases, exports and outbound prompts out of Git and logs.
+- Preserve local-only behavior and explicit choice before sending private context to a remote provider. End session commits to contexts and goals without per-item approval but must stay reversible (undo) and local; keep Schedule Maxing write approval in the app. Use supported Schedule Maxing interfaces and leave its database under its control.
 
 ## Documentation
 

@@ -329,6 +329,8 @@ class AppWindow:
 
     def on_event(self, event):
         conv = self.conversation
+        if self._on_side_event(event):
+            return
         if event.kind == "providers_checked":
             if self.page_name == "settings":
                 self.pages["settings"].refresh()
@@ -358,10 +360,16 @@ class AppWindow:
             self.pages["summary"].on_review_event(event)
             if event.session_id == self.ctl.current.id and self.page_name == "summary":
                 self.pages["summary"].refresh()
-            if event.kind == "review_ready":
-                self.announce("Draft summary ready")
+            if event.kind == "review_ready" and event.data.get("committed"):
+                self.after_review()
+                rec = (self.ctl.last_commit(event.session_id) or {}).get("record", {})
+                n = len(rec.get("contexts", []))
+                self.announce(f"Session saved: summary, {n} context update{'s' if n != 1 else ''}"
+                              f" and {len(rec.get('notes', []))} goal note(s)")
+            elif event.kind == "review_ready":
+                self.announce("Summary ready. Choose whether to save it to this device.")
             else:
-                self.announce("The draft summary couldn't be made")
+                self.announce("The summary couldn't be written")
             return
         if event.session_id == self.ctl.current.id:
             conv.render_transcript()
@@ -377,8 +385,34 @@ class AppWindow:
                           + ". Retry or edit the message.")
         elif event.kind == "reply_stopped":
             self.announce("Stopped")
-        elif event.kind == "requests":
-            self.announce("Your request is shown under your message. Confirm it there.")
+
+    def _on_side_event(self, event):
+        """Send to Dot and dictation events. Returns True when handled."""
+        kind = event.kind
+        if kind == "dot_result":
+            self.announce({"sent": "Sent to Dot", "unknown": "Delivery to Dot unknown: check Slack",
+                           "handoff": "Send to Dot needs a manual handoff",
+                           }.get(event.data["state"], "The message to Dot wasn't sent"))
+            if event.session_id == self.ctl.current.id:
+                self.conversation.render_transcript()
+            return True
+        if kind == "dot_setup":
+            self.pages["settings"].dot_message = ("" if event.data["ok"] else event.data["message"])
+            self.announce("Send to Dot is set up" if event.data["ok"] else "Send to Dot isn't set up")
+            if self.page_name == "settings":
+                self.pages["settings"].refresh()
+            return True
+        if kind in ("dictation_done", "dictation_failed"):
+            (self.conversation.on_dictation_done if kind == "dictation_done"
+             else self.conversation.on_dictation_failed)(event)
+            return True
+        if kind in ("speech_installed", "speech_install_failed"):
+            self.announce("Speech model installed. Dictation works offline now." if kind == "speech_installed"
+                          else event.data.get("message", "The speech model wasn't installed."))
+            if self.page_name == "settings":
+                self.pages["settings"].refresh()
+            return True
+        return False
 
     def announce(self, text):
         """One accessible status message without moving focus."""

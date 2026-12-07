@@ -3,7 +3,8 @@
 Only the application controller opens these connections. Saved sessions, goals, contexts and
 approved memory live in the on-disk database. Session-only chats use an in-memory
 database with the same schema, so they disappear when the app closes. That includes their
-redaction placeholders, pending proposals and provider conversation ID.
+pending proposals and provider conversation ID. The `redactions` table holds placeholders that earlier
+versions wrote before a remote send; nothing writes it now, and it is deleted with its session.
 
 Schema changes: raise SCHEMA_VERSION, change SCHEMA so a fresh database is created at the new
 version, and add a `_migrate_<n>` step to MIGRATIONS that upgrades the previous version in place.
@@ -13,7 +14,7 @@ import sqlite3
 import uuid
 from datetime import datetime, timezone
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 
 class SchemaTooNew(RuntimeError):
@@ -163,6 +164,16 @@ CREATE TABLE IF NOT EXISTS chat_proposals(
     decided_utc TEXT
 );
 CREATE INDEX IF NOT EXISTS chat_proposals_session ON chat_proposals(session_id);
+CREATE TABLE IF NOT EXISTS session_commits(
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    revision INTEGER NOT NULL,
+    summary TEXT NOT NULL,
+    record_json TEXT NOT NULL,
+    created_utc TEXT NOT NULL,
+    undone_utc TEXT
+);
+CREATE INDEX IF NOT EXISTS session_commits_session ON session_commits(session_id);
 CREATE TABLE IF NOT EXISTS redactions(
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     placeholder TEXT NOT NULL,
@@ -263,7 +274,12 @@ def _migrate_3(conn):
                  "WHERE turns.session_id = sessions.id) WHERE state = 'reviewed'")
 
 
-MIGRATIONS = {2: _migrate_2, 3: _migrate_3}
+def _migrate_4(conn):
+    """End session is a commit with no per-item review: what each commit changed, so it can be undone."""
+    conn.execute(_table_sql("session_commits"))
+
+
+MIGRATIONS = {2: _migrate_2, 3: _migrate_3, 4: _migrate_4}
 
 
 def connect(path=":memory:"):

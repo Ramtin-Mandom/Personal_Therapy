@@ -1,13 +1,14 @@
 """Controller part: remote-assisted turns.
 
-A remote turn has two background steps. First the local model makes a redacted copy of everything
-user-derived that would go out (the message, selected contexts, linked goals and any history the
-provider does not have yet). The app builds the request from that copy. If the destination or the set
-of sources is new for this session, the user reviews it in the preview and may remove or edit parts.
-Only then is the user's turn saved and the request sent through the provider adapter.
+A remote turn has two background steps. First the local model routes the message (`app/router.py`): does it
+ask for something to be passed to Dot, or for a change to goals? The app builds the request from the message,
+the selected contexts, the goals that fit and any history the provider does not have yet, as the user wrote
+them, plus an APP REQUEST section for what the router found. If the destination or the set of sources is new
+for this session, the user reviews it in the preview and may remove or edit parts. Only then is the user's
+turn saved and the request sent through the provider adapter.
 
-If redaction fails or the user declines, nothing is sent and the draft stays in the composer; the user
-can reply locally or write without a reply. The raw text is never sent as a fallback.
+The provider answers in the router's format: the answer, the message for Dot and proposals. `router.split`
+takes it apart and `_dispatch` sends each part where it belongs.
 
 One provider conversation belongs to one Reflection session. Its provider is fixed once anything has
 been sent. If the conversation cannot be continued, the session is marked blocked; a replacement is
@@ -17,13 +18,13 @@ request and turn reference, which the provider is told to answer only once.
 import json
 import os
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
-from app import actions_flow, db, providers, redaction, remote_request, safety
+from app import db, goals_repo, providers, remote_request, router, safety
 from app import proposals as proposals_mod
 from app import sessions_repo as srepo
 from app.context import select_recent_turns
-from app.ollama_client import Cancelled, ModelError
+from app.ollama_client import ModelError
 from app.reply_text import ReplyError, sanitize_reply
 
 REMOTE_HISTORY_TOKENS = 2500
@@ -38,10 +39,8 @@ class PreparedSend:
     turn_id: str
     provider_id: str
     request: remote_request.OutboundRequest
-    new_entries: dict
     needs_review: bool
-    cards: list = field(default_factory=list)     # request cards to store with the user's turn
-    app: dict = None                              # what the reply should contain (actions_flow.app_request)
+    app: dict = None                              # {"route": router.Route.to_json()}: what the answer must contain
 
 
 class RemoteChatMixin:
@@ -111,11 +110,11 @@ class RemoteChatMixin:
         spec = providers.spec(provider_id or self.session_provider_id())
         return {"provider": spec.id, "model": spec.model, "effort": spec.effort} if spec else {}
 
-    # ------------------------------------------------------------------ step 1: redact and build the request
+    # ------------------------------------------------------------------ step 1: route and build the request
     def prepare_remote(self, text):
         """Starts a remote-assisted turn. Emits remote_review (the user must approve the preview), or sends
-        straight away when this destination and these sources were approved before; remote_failed when a
-        private copy could not be made. The composer text is not touched here."""
+        straight away when this destination and these sources were approved before; remote_failed when the
+        request could not be prepared. The composer text is not touched here."""
         text = text.strip()
         if not text:
             raise ValueError("empty message")
@@ -129,78 +128,30 @@ class RemoteChatMixin:
         cur = self.current
         provider_id = self.session_provider_id()
         sid = cur.id
-        conn = self.conn_for(sid) if sid else self._conn_for_persistence(cur.persistence)
-        mapping = redaction.load_map(conn, sid) if sid else {}
         contexts = self.selected_contexts()
-        goals = remote_request.relevant_goals(self.goal_details(self.goals_in_view()), text)
-        step = self.next_step()
+        inputs = self._route_inputs(sid)
+        relevant = remote_request.relevant_goals(self.goal_details(self.goals_in_view()), text)
+        every_goal = self.goal_details(goals_repo.list_goals(self.store))
         history = self._history_for_provider(sid) if sid else []
-        segments = {"message": text}
-        for c in contexts:
-            segments[f"cname:{c['id']}"] = c["name"]
-            segments[f"cbody:{c['id']}"] = c["body"]
-        for g in goals:
-            segments[f"gtitle:{g['goal']['id']}"] = g["goal"]["text"]
-            segments[f"goutcome:{g['goal']['id']}"] = g["goal"].get("outcome", "")
-            for m in g["milestones"]:
-                segments[f"mtitle:{m['id']}"] = m["title"]
-                segments[f"mcrit:{m['id']}"] = m["criteria"]
-            for n in g["notes"]:
-                segments[f"note:{n['id']}"] = n["note"]
-        if step:
-            segments["step"] = step["text"]
-        for t in history:
-            segments[f"hist:{t['id']}"] = t["text"]
-        cache_key = lambda k: (provider_id, k, segments[k])          # noqa: E731
-        cached = {k: self.redaction_cache[cache_key(k)] for k in segments if cache_key(k) in self.redaction_cache}
-        todo = {k: v for k, v in segments.items() if k not in cached}
         turn_id = db.new_id()
         flags = {f for f, hit in (("danger", safety.danger_cue(text)), ("medical", safety.medical_request(text))) if hit}
-        redactor = redaction.Redactor(self.client, self.pref("model"))
-        requests = self._request_inputs(text, sid)
-        sent_goals = {g["goal"]["id"] for g in goals}
-
-        def provider_drafts(r, target_id):
-            return r.intent == "goal_add" or target_id in sent_goals
 
         def work(token):
-            plan = None
-            if requests:                       # the local model decides what was asked, before anything is sent
-                try:
-                    plan = self._run_pipeline(text, requests, token, draft_here=lambda r, t: not provider_drafts(r, t))
-                except Cancelled:
-                    raise
-                except Exception:
-                    plan = None
-            return plan, redactor.redact(todo, mapping, token)
+            return self._route(text, inputs, token)      # the local model decides what the message needs
 
-        def done(result):
+        def done(r):
             self.preparing = None
-            plan, (out, new) = result
             if self.current is not cur:
                 return                                      # the user moved to another session
-            for k, v in out.items():
-                if not k.startswith("hist:") and k != "message":
-                    self.redaction_cache[cache_key(k)] = v
-            red = {**cached, **out}
-            ctx = [{"id": c["id"], "name": red[f"cname:{c['id']}"], "body": red[f"cbody:{c['id']}"],
-                    "version": c["version"]} for c in contexts]
-            gl = [{"goal": {**g["goal"], "text": red[f"gtitle:{g['goal']['id']}"],
-                            "outcome": red[f"goutcome:{g['goal']['id']}"]},
-                   "milestones": [{**m, "title": red[f"mtitle:{m['id']}"], "criteria": red[f"mcrit:{m['id']}"]}
-                                  for m in g["milestones"]],
-                   "notes": [{**n, "note": red[f"note:{n['id']}"]} for n in g["notes"]],
-                   "summary": g["summary"]} for g in goals]
-            hist = [{**t, "text": red[f"hist:{t['id']}"]} for t in history]
-            request = remote_request.build(cur.settings, flags, f"T-{turn_id[:12]}", red["message"], ctx, gl, hist,
-                                           next_step=red.get("step"))
-            cards, app = [], None
-            if plan is not None:
-                app_text, app, cards = actions_flow.app_request(plan, request.labels)
-                request = request.with_app(app_text)
+            # A change to goals needs every goal the user could mean; otherwise the few that fit the message.
+            goals = every_goal if r.goals else relevant
+            ctx = [{"id": c["id"], "name": c["name"], "body": c["body"], "version": c["version"]} for c in contexts]
+            request = remote_request.build(cur.settings, flags, f"T-{turn_id[:12]}", text, ctx, goals, history)
+            request = request.with_app(router.task_text(r))
+            app = {"route": r.to_json()}
             consent = json.loads(self.session()["consent_json"]) if self.session() else {}
             review = remote_request.needs_review(consent, self.destination(provider_id), request.sources())
-            self.prepared = PreparedSend(cur, text, turn_id, provider_id, request, new, review, cards, app)
+            self.prepared = PreparedSend(cur, text, turn_id, provider_id, request, review, app)
             if review:
                 self.listener(self._event("remote_review", cur.id))
             else:
@@ -209,8 +160,7 @@ class RemoteChatMixin:
 
         def failed(exc):
             self.preparing = None
-            message = str(exc) if isinstance(exc, (redaction.RedactionError, ModelError)) else \
-                "The private copy could not be prepared."
+            message = str(exc) if isinstance(exc, ModelError) else "The request could not be prepared."
             self.listener(self._event("remote_failed", cur.id, {"message": message}))
 
         def cancelled():
@@ -253,7 +203,6 @@ class RemoteChatMixin:
         self.prepared = None
         sid = self._ensure_row()
         conn = self.conn_for(sid)
-        redaction.save_entries(conn, sid, p.new_entries)
         if approved:
             s = srepo.get_session(conn, sid)
             old = json.loads(s["consent_json"] or "{}")
@@ -265,9 +214,7 @@ class RemoteChatMixin:
         tid = srepo.add_turn(conn, sid, "user", p.text, self.current.settings.to_json(), "pending", route="remote",
                              outbound_text=outbound, turn_id=p.turn_id)
         srepo.set_draft(conn, sid, "")
-        self._store_cards(sid, tid, p.cards)
         self._send_remote(sid, tid)
-        self.current.excluded.clear()
         return {"turn_id": tid, "danger": safety.danger_cue(p.text)}
 
     # ------------------------------------------------------------------ step 3: send over one conversation
@@ -333,24 +280,21 @@ class RemoteChatMixin:
             if srepo.get_session(c, sid) is None:
                 return
             srepo.set_provider(c, sid, provider_id, result.conversation_id, "active")
-            mapping = redaction.load_map(c, sid)
+            r = router.Route.from_json((outbound.get("app") or {}).get("route"))
             try:
-                reply, props = proposals_mod.parse_reply(result.data, outbound["labels"], mapping)
-                reply = sanitize_reply(reply, REMOTE_REPLY_CHARS)
+                out = router.split(result.data, r, outbound["labels"], suggestions=True)
+                out.answer = sanitize_reply(out.answer, REMOTE_REPLY_CHARS)
             except (proposals_mod.ProposalError, ReplyError):
                 srepo.set_turn_delivery(c, tid, "unanswered")
                 self.listener(self._event("reply_failed", sid, {"turn_id": tid, "code": "malformed"}))
                 return
-            props, fallback = actions_flow.filter_reply(props, outbound.get("app"))
-            if safety.unsafe_medical_reply(reply):
-                reply, props = safety.MEDICAL_FALLBACK, []
-            settings_json = turn["settings_json"]
-            reply_id = srepo.add_turn(c, sid, "assistant", reply, settings_json, "reply", route="remote")
+            if safety.unsafe_medical_reply(out.answer):
+                out.answer, out.proposals = safety.MEDICAL_FALLBACK, []
+            reply_id = srepo.add_turn(c, sid, "assistant", out.answer, turn["settings_json"], "reply", route="remote")
             srepo.set_turn_delivery(c, tid, "answered")
             srepo.set_turn_remote(c, tid, "sent")
-            if props or fallback:
-                proposals_mod.save_chat_proposals(c, sid, reply_id, props + fallback)
-            self.listener(self._event("reply", sid, {"turn_id": tid, "proposals": len(props)}))
+            cards = self._dispatch(sid, reply_id, out)
+            self.listener(self._event("reply", sid, {"turn_id": tid, "proposals": cards}))
 
         def failed(exc):
             self.pending = None

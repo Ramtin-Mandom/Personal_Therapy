@@ -60,17 +60,6 @@ def env(tmp_path):
     ctl.shutdown()
 
 
-def review_json(labels_to_use):
-    def build(messages):
-        return json.dumps({"summary": "You talked about the practice sheet.", "proposals": [
-            {"kind": "helpful_strategy", "text": "Opening one question helped", "source_turn_ids": [labels_to_use[0]],
-             "speaker": "user"},
-            {"kind": "preference", "text": "You prefer mornings", "source_turn_ids": [labels_to_use[1]],
-             "speaker": "model"},
-        ]})
-    return build
-
-
 def test_draft_row_created_and_removed(env):
     ctl, _, _ = env
     assert ctl.list_sessions() == []
@@ -160,114 +149,157 @@ def test_tool_request_reply_is_rejected(env):
     assert events[-1].data["code"] == "malformed"
 
 
-def test_end_review_commits_exactly_approved_items(env):
+def commit_json(**kw):
+    base = {"summary": "You talked about opening the practice sheet.\n\nYou noticed that starting small helped.",
+            "contexts": [], "goals": []}
+    return json.dumps(base | kw)
+
+
+def study_world(ctl):
+    study = ctl.create_context("Study", "Second year.")
+    gid = ctl.add_goal("Practice twice a week", [study], milestones=[{"title": "Open the practice sheet"}])
+    ctl.select_context(study)
+    ctl.set_settings(feeling=Feeling.READY)
+    return study, gid
+
+
+def test_end_session_commits_summary_contexts_and_goals(env):
     ctl, runner, events = env
-    ctl.set_settings(feeling=Feeling.TIRED)
-    ctl.send("Opening just the first question helped yesterday.")
+    study, gid = study_world(ctl)
+    ctl.send("I opened the practice sheet and did the first question.")
     settle(ctl)
-    runner.replies = [review_json(["T1", "T2"])]
+    runner.replies = [commit_json(contexts=[{"context": "C1", "text": "Starting with one question works for me."}],
+                                  goals=[{"goal": "G1", "note": "Did the first question.", "met": ["M1"]}])]
     ctl.end_session()
     settle(ctl)
-    assert events[-1].kind == "review_ready"
     sid = ctl.current.id
-    draft = ctl.review_draft()
-    props = draft["proposals"]
-    assert [p.origin for p in props] == ["user_statement", "model_inference"]
-    assert props[0].source_turn_ids == (ctl.turns()[0]["id"],)
-    edited = [props[0].replace(text="Opening one question helped yesterday", decision="approved"),
-              props[1].replace(decision="discarded")]
-    with pytest.raises(ValueError):
-        ctl.finish_review(sid, draft["summary"], [edited[0], props[1]])   # one still undecided
-    result = ctl.finish_review(sid, draft["summary"], edited)
-    assert result == {"memories": 1, "progress": 0, "replayed": False}
-    again = ctl.finish_review(sid, draft["summary"], edited)                # replay after commit
-    assert again["replayed"] is True
-    mems = ctl.memories()
-    assert [m["text"] for m in mems] == ["Opening one question helped yesterday"]
-    assert ctl.session(sid)["state"] == "reviewed"
-    # The approved memory is offered as context next time; the discarded one never is.
-    ctl.new_session()
-    texts = [i["text"] for i in ctl.context_items("practice")]
-    assert "Opening one question helped yesterday" in texts and "You prefer mornings" not in texts
+    assert events[-1].kind == "review_ready" and events[-1].data["committed"] is True
+    request = runner.calls[-1]
+    assert request["num_predict"] == 2000 and "User: I opened the practice sheet" in request["messages"][1]["content"]
+    s = ctl.session(sid)
+    assert s["state"] == "reviewed" and s["summary"].startswith("You talked about opening")
+    assert ctl.context(study)["body"].endswith(": Starting with one question works for me.")
+    assert [e["note"] for e in ctl.progress(gid)] == ["Did the first question."]
+    assert ctl.goal_progress(gid)["all_met"]
+    rec = ctl.last_commit(sid)["record"]
+    assert [c["name"] for c in rec["contexts"]] == ["Study"] and len(rec["milestones"]) == 1
+    # Undo puts contexts and goals back; the summary stays
+    ctl.undo_commit(sid)
+    assert ctl.context(study)["body"] == "Second year." and ctl.progress(gid) == []
+    assert not ctl.goal_progress(gid)["all_met"] and ctl.session(sid)["summary"]
 
 
-def test_return_to_chat_supersedes_draft(env):
+def test_continuing_and_ending_again_covers_only_new_turns(env):
     ctl, runner, _ = env
-    ctl.set_settings(feeling=Feeling.READY)
-    ctl.write_journal("A note")
-    runner.replies = [json.dumps({"summary": "s", "proposals": []})]
-    rev = ctl.end_session()
+    study, _ = study_world(ctl)
+    ctl.send("First topic: the practice sheet.")
     settle(ctl)
+    runner.replies = [commit_json(summary="Part one.")]
+    ctl.end_session()
+    settle(ctl)
+    sid = ctl.current.id
+    ctl.continue_session(sid)
+    ctl.send("Second topic: sleep.")
+    settle(ctl)
+    runner.replies = [commit_json(summary="Part two.")]
+    ctl.end_session()
+    settle(ctl)
+    sent = runner.calls[-1]["messages"][1]["content"]
+    assert "Second topic" in sent and "First topic" not in sent
+    assert ctl.session(sid)["summary"] == "Part one.\n\nPart two."
+
+
+def test_return_to_chat_while_the_summary_is_written(env):
+    ctl, runner, _ = env
+    study, _ = study_world(ctl)
+    ctl.write_journal("A note")
+    runner.block = threading.Event()
+    rev = ctl.end_session()
     sid = ctl.current.id
     ctl.return_to_chat(sid)
-    assert ctl.session(sid)["state"] == "open" and ctl.session(sid)["revision"] == rev + 1
-    assert ctl.review_draft(sid) is None
+    runner.block.set()
+    settle(ctl)
+    s = ctl.session(sid)
+    assert s["state"] == "open" and s["revision"] == rev + 1 and ctl.last_commit(sid) is None
+    assert ctl.context(study)["version"] == 1
 
 
-def test_session_only_chat_stays_in_memory_and_saves_selected_items(env, tmp_path):
-    ctl, runner, _ = env
+def test_session_only_chat_asks_once_before_writing_to_this_device(env, tmp_path):
+    ctl, runner, events = env
+    study = ctl.create_context("Study", "Second year.")
     ctl.new_session("session_only")
+    ctl.select_context(study)
     ctl.set_settings(feeling=Feeling.TIRED)
-    ctl.send("Short walks help me reset.")
+    ctl.send("Short walks help me reset before studying.")
     settle(ctl)
     sid = ctl.current.id
-    on_disk = db.connect(str(tmp_path / "reflection.db"))
-    assert on_disk.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 0
-    assert on_disk.execute("SELECT COUNT(*) FROM turns").fetchone()[0] == 0
-    runner.replies = [review_json(["T1", "T2"])]
+    runner.replies = [commit_json(contexts=[{"context": "C1", "text": "Short walks help me reset."}])]
     ctl.end_session()
     settle(ctl)
-    props = ctl.review_draft(sid)["proposals"]
-    ctl.finish_review(sid, "", [props[0].replace(decision="approved"), props[1].replace(decision="discarded")])
-    ev = on_disk.execute("SELECT session_id, turn_id, note FROM evidence").fetchall()
-    assert len(ev) == 1 and ev[0]["session_id"] is None and "session-only" in ev[0]["note"]
+    assert events[-1].data["committed"] is False
+    assert ctl.pending_commit(sid).contexts[0]["text"] == "Short walks help me reset."
+    assert ctl.context(study)["version"] == 1                       # nothing written yet
+    ctl.save_pending_commit(sid)
+    assert ctl.context(study)["body"].endswith("Short walks help me reset.")
+    on_disk = db.connect(str(tmp_path / "reflection.db"))
+    assert on_disk.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 0
     assert on_disk.execute("SELECT COUNT(*) FROM turns").fetchone()[0] == 0
     on_disk.close()
 
 
-def test_goal_progress_and_progress_proposal(env):
-    ctl, runner, _ = env
-    gid = ctl.add_goal("Practice twice a week", [ctl.create_context("Study")])
-    assert ctl.pinned_goal()["id"] == gid
-    ctl.record_progress(gid, "progress", "Opened one question", "2026-12-01")
-    ctl.set_settings(feeling=Feeling.READY)
-    ctl.write_journal("I opened the sheet but stopped there.")
-    runner.replies = [lambda m: json.dumps({"summary": "s", "proposals": [
-        {"kind": "setback", "text": "Opened the sheet but stopped there", "source_turn_ids": ["T1"],
-         "speaker": "user"}]})]
+def test_failed_summary_then_write_it_myself_or_end_without(env):
+    ctl, runner, events = env
+    study, _ = study_world(ctl)
+    ctl.write_journal("A note")
+    runner.replies = [ModelError("unavailable")]
     ctl.end_session()
     settle(ctl)
     sid = ctl.current.id
-    p = ctl.review_draft(sid)["proposals"][0]
-    assert p.goal_id == gid
-    ctl.finish_review(sid, "s", [p.replace(decision="approved")])
-    entries = ctl.progress(gid)
-    assert [e["kind"] for e in entries] == ["setback", "progress"]
-    assert entries[0]["origin"] == "user_statement"
+    assert events[-1].kind == "review_failed" and events[-1].data["code"] == "unavailable"
+    assert ctl.session(sid)["state"] == "ended"
+    ctl.write_summary_myself(sid, "I wrote this myself.")
+    assert ctl.session(sid)["summary"] == "I wrote this myself." and ctl.context(study)["version"] == 1
+    ctl.continue_session(sid)
+    ctl.write_journal("Another note")
+    runner.replies = ["not json"]
+    ctl.end_session()
+    settle(ctl)
+    assert events[-1].data["code"] == "malformed"
+    ctl.close_without_summary(sid)
+    assert ctl.session(sid)["state"] == "reviewed" and ctl.session(sid)["summary"] == "I wrote this myself."
 
 
-def test_delete_chat_removes_source_only_records_or_keeps_them(env):
+def test_session_with_nothing_new_commits_without_a_model_call(env):
     ctl, runner, _ = env
+    study_world(ctl)
+    ctl.write_journal("A note")
+    runner.replies = [commit_json()]
+    ctl.end_session()
+    settle(ctl)
+    sid = ctl.current.id
+    ctl.continue_session(sid)
+    calls = len(runner.calls)
+    ctl.end_session()
+    settle(ctl)
+    assert len(runner.calls) == calls and ctl.session(sid)["state"] == "reviewed"
+
+
+def test_delete_chat_removes_its_goal_notes_or_keeps_them(env):
+    ctl, runner, _ = env
+    study, gid = study_world(ctl)
     for keep in (False, True):
         ctl.new_session()
+        ctl.select_context(study)
         ctl.set_settings(feeling=Feeling.READY)
         ctl.write_journal("Writing first thing helps.")
-        runner.replies = [lambda m: json.dumps({"summary": "s", "proposals": [
-            {"kind": "helpful_strategy", "text": f"Writing first helps {keep}", "source_turn_ids": ["T1"],
-             "speaker": "user"}]})]
+        runner.replies = [commit_json(goals=[{"goal": "G1", "note": f"Wrote first {keep}", "met": []}])]
         ctl.end_session()
         settle(ctl)
         sid = ctl.current.id
-        p = ctl.review_draft(sid)["proposals"][0]
-        ctl.finish_review(sid, "s", [p.replace(decision="approved")])
-        preview = ctl.deletion_preview(sid)
-        assert len(preview["derived_only"]) == 1
+        assert len(ctl.deletion_preview(sid)["derived_only"]) == 1
         ctl.delete_session(sid, keep_derived=keep)
         assert ctl.session(sid) is None
-    texts = [m["text"] for m in ctl.memories()]
-    assert texts == ["Writing first helps True"]
-    ev = ctl.store.execute("SELECT session_id, note FROM evidence").fetchall()
-    assert ev[0]["session_id"] is None and ev[0]["note"] == "Source chat deleted."
+    assert [e["note"] for e in ctl.progress(gid)] == ["Wrote first True"]
 
 
 def test_export_backup_and_restore(env, tmp_path):
