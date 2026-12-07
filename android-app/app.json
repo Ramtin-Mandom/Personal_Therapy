@@ -1,0 +1,43 @@
+{
+  "expo": {
+    "name": "Reflection Sample",
+    "slug": "reflection-android-sample",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/images/reflection-icon.png",
+    "scheme": "reflectionsample",
+    "userInterfaceStyle": "automatic",
+    "android": {
+      "adaptiveIcon": {
+        "backgroundColor": "#EAF6F6",
+        "foregroundImage": "./assets/images/reflection-icon.png",
+        "monochromeImage": "./assets/images/reflection-mono.png"
+      },
+      "predictiveBackGestureEnabled": false,
+      "softwareKeyboardLayoutMode": "resize"
+    },
+    "web": {
+      "output": "static",
+      "favicon": "./assets/images/favicon.png"
+    },
+    "plugins": [
+      "expo-router",
+      [
+        "expo-splash-screen",
+        {
+          "backgroundColor": "#FCFEFE",
+          "image": "./assets/images/reflection-icon.png",
+          "imageWidth": 96,
+          "dark": {
+            "backgroundColor": "#102426",
+            "image": "./assets/images/reflection-icon.png"
+          }
+        }
+      ]
+    ],
+    "experiments": {
+      "typedRoutes": true,
+      "reactCompiler": true
+    }
+  }
+}
