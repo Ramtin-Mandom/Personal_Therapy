@@ -65,6 +65,8 @@ class SessionsPanel:
             extras = []
             if s["state"] == "draft":
                 extras.append("Draft")
+            if s.get("mode") == "yapping":
+                extras.append("Yapping")
             if s["persistence"] == "session_only":
                 extras.append("Session only")
             if s["state"] == "ended":

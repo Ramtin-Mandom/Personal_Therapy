@@ -346,6 +346,13 @@ class AppWindow:
                 self.pages["settings"].refresh()
             conv.refresh_context_count()
             return
+        if event.kind in ("remote_review", "remote_failed", "remote_sent") and event.data.get("origin") == "phone":
+            # The phone reviews its own requests and shows its own errors; here the window just keeps up.
+            if event.session_id == self.ctl.current.id:
+                conv.refresh(keep_input=True)
+            self.sessions.refresh()
+            self.pump()
+            return
         if event.kind == "remote_review":
             if event.session_id == (self.ctl.current.id or ""):
                 self.root.after_idle(conv.on_remote_review)
@@ -508,8 +515,9 @@ class AppWindow:
         if not account.username():
             raise ValueError("Create the phone account first.")
         port = int(self.ctl.pref("phone_port") or DEFAULT_PORT)
-        server = PhoneServer(PhoneApi(self.ctl, before_switch=self.conversation.flush_draft), Bridge(), account,
-                             host=self.phone_host, port=port)
+        api = PhoneApi(self.ctl, before_switch=self.conversation.flush_draft,
+                       settings_changed=self._phone_settings_changed)
+        server = PhoneServer(api, Bridge(), account, host=self.phone_host, port=port)
         server.start()
         self.phone = server
         self._phone_poll()
@@ -521,6 +529,13 @@ class AppWindow:
             self._phone_job = None
         if server is not None:
             server.stop()
+
+    def _phone_settings_changed(self):
+        """The phone changed the default approach or the model: show it here, and check a new model."""
+        self.pump()
+        self.conversation.refresh_status()
+        if self.page_name == "settings":
+            self.pages["settings"].refresh()
 
     def _phone_poll(self):
         """Runs phone requests on this (the UI) thread while the server is on, then shows what they changed."""

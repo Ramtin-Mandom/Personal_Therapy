@@ -14,11 +14,14 @@ Routes (JSON in and out):
   GET  /api/sessions                               -> {sessions: [...]}
   GET  /api/sessions/<id>?since=<version>&wait=<s> -> session view + version (waits for a change when since is
                                                       the current version)
-  POST /api/sessions/<id|new>/messages {text, feeling?, depth?, context_ids?}
-  POST /api/sessions/<id>/options {feeling?, depth?, context_ids?}
+  POST /api/sessions/<id|new>/messages {text, feeling?, depth?, approach?, style?, context_ids?, mode? (new only)}
+  POST /api/sessions/<id>/options {feeling?, depth?, approach?, style?, context_ids?, route?}
+  POST /api/sessions/<id>/approve {remove?: [block keys]} | /decline   -> a remote request waiting for the phone
   POST /api/sessions/<id>/stop | /end | /continue | /undo
   GET  /api/planning                               -> {contexts, goals}
   POST /api/milestones/<id> {met}                  -> the goal's progress
+  GET  /api/settings                               -> approaches, default approach, model and installed models
+  POST /api/settings {default_approach?, model?}   -> the same
 """
 import json
 import queue
@@ -36,7 +39,7 @@ DEFAULT_PORT = 8765
 MAX_BODY = 64 * 1024
 MAX_WAIT = 25
 CALL_TIMEOUT = 30
-SESSION_PATH = re.compile(r"^/api/sessions/([A-Za-z0-9_-]{1,64})(?:/(messages|options|stop|end|continue|undo))?$")
+SESSION_PATH = re.compile(r"^/api/sessions/([A-Za-z0-9_-]{1,64})(?:/(messages|options|stop|end|continue|undo|approve|decline))?$")
 MILESTONE_PATH = re.compile(r"^/api/milestones/([A-Za-z0-9_-]{1,64})$")
 
 
@@ -272,6 +275,11 @@ class _Handler(BaseHTTPRequestHandler):
             return self._reply(200, {"sessions": self._call(app.api.list_sessions, changes=False)})
         if path == "/api/planning" and method == "GET":
             return self._reply(200, self._call(app.api.planning, changes=False))
+        if path == "/api/settings" and method == "GET":
+            return self._reply(200, self._call(app.api.settings, changes=False))
+        if path == "/api/settings" and method == "POST":
+            return self._reply(200, self._call(lambda: app.api.set_settings(body.get("default_approach"),
+                                                                            body.get("model"))))
         m = MILESTONE_PATH.match(path)
         if m and method == "POST":
             return self._reply(200, self._call(lambda: app.api.set_milestone(m.group(1), body.get("met"))))
@@ -286,10 +294,16 @@ class _Handler(BaseHTTPRequestHandler):
         if action == "messages":
             result = self._call(lambda: app.api.send(None if sid == "new" else sid, body.get("text"),
                                                      body.get("feeling"), body.get("depth"),
-                                                     body.get("context_ids")))
+                                                     body.get("context_ids"), body.get("approach"),
+                                                     body.get("mode"), body.get("style"), body.get("route")))
         elif action == "options":
             result = self._call(lambda: app.api.set_options(sid, body.get("feeling"), body.get("depth"),
-                                                            body.get("context_ids")))
+                                                            body.get("context_ids"), body.get("approach"),
+                                                            body.get("style"), body.get("route")))
+        elif action == "approve":
+            result = self._call(lambda: app.api.approve(sid, body.get("remove", [])))
+        elif action == "decline":
+            result = self._call(lambda: app.api.decline(sid))
         elif action == "undo":
             result = self._call(lambda: app.api.undo(sid))
         elif action == "stop":

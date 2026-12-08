@@ -6,6 +6,9 @@ turned off, so the model has no way to open Reflection's database, files, creden
 Maxing. One provider conversation is kept per Reflection session: the first send creates it and every
 later send or retry resumes that same conversation. A replacement is never created silently.
 
+A yapping turn (`web_search=True`, `schema=None`) is plain conversation: the only tool it gets is the
+provider's own web search (Claude Code's WebSearch, Codex's live web search), and the answer is plain text.
+
 Verified on 2026-12-06 against official docs and the installed clients (Claude Code 2.1.334,
 codex-cli 0.174.0-alpha.17), including a synthetic canary-file test and a resume test for each model.
 """
@@ -183,6 +186,10 @@ def _version(runner, exe, cwd):
 
 # ---------------------------------------------------------------- adapters
 
+# Claude Code's own system prompt is for coding; a yapping turn, which has no app header, gets this instead.
+CLAUDE_PLAIN_SYSTEM = "You are Claude, talking with the user."
+
+
 class ClaudeAdapter:
     def __init__(self, provider_spec, runner=None, exe="auto"):
         self.spec = provider_spec
@@ -198,11 +205,14 @@ class ClaudeAdapter:
             return Availability(False, f"Claude Code did not start: {e}")
 
     def send(self, *, conversation_id, create, prompt, system, schema, cwd, token, timeout=300,
-             on_conversation=None):
+             on_conversation=None, web_search=False, effort=None):
         s = self.spec
-        args = [self.exe, "-p", "--model", s.model, "--effort", s.effort, "--tools", "", "--strict-mcp-config",
+        tools = ["--tools", "WebSearch", "--allowedTools", "WebSearch"] if web_search else ["--tools", ""]
+        args = [self.exe, "-p", "--model", s.model, "--effort", effort or s.effort, *tools, "--strict-mcp-config",
                 "--mcp-config", '{"mcpServers":{}}', "--setting-sources", "", "--disable-slash-commands",
-                "--output-format", "json", "--json-schema", json.dumps(schema), "--system-prompt", system]
+                "--output-format", "json", "--system-prompt", system or CLAUDE_PLAIN_SYSTEM]
+        if schema is not None:
+            args += ["--json-schema", json.dumps(schema)]
         args += ["--session-id", conversation_id] if create else ["--resume", conversation_id]
         try:
             code, out, err = self.runner.run(args, prompt, cwd, token, timeout)
@@ -228,6 +238,11 @@ class ClaudeAdapter:
             raise ProviderError("model_mismatch", f"Claude answered with {', '.join(used) or 'an unknown model'}")
         if result.get("session_id") not in (None, conversation_id):
             raise ProviderError("continuation", "Claude answered in a different conversation")
+        if schema is None:
+            text = result.get("result")
+            if not isinstance(text, str) or not text.strip():
+                raise ProviderError("malformed", "Claude returned an empty answer")
+            return RemoteResult({"answer": text}, conversation_id)
         data = result.get("structured_output")
         if not isinstance(data, dict):
             raise ProviderError("malformed", "Claude did not return the structured reply")
@@ -268,13 +283,15 @@ class CodexAdapter:
         return path
 
     def send(self, *, conversation_id, create, prompt, system, schema, cwd, token, timeout=300,
-             on_conversation=None):
+             on_conversation=None, web_search=False, effort=None):
         s = self.spec
-        common = ["--json", "-m", s.model, "-c", f'model_reasoning_effort="{s.effort}"', "-c", 'web_search="disabled"']
+        search = "live" if web_search else "disabled"
+        common = ["--json", "-m", s.model, "-c", f'model_reasoning_effort="{effort or s.effort}"', "-c", f'web_search="{search}"']
         for feature in CODEX_OFF:
             common += ["--disable", feature]
-        common += ["--skip-git-repo-check", "--ignore-user-config", "--ignore-rules", "--output-schema",
-                   self._schema_file(schema)]
+        common += ["--skip-git-repo-check", "--ignore-user-config", "--ignore-rules"]
+        if schema is not None:
+            common += ["--output-schema", self._schema_file(schema)]
         if create:
             args = [self.exe, "exec"] + common + ["--sandbox", "read-only", "-C", cwd, "-"]
         else:
@@ -291,8 +308,8 @@ class CodexAdapter:
                 if create and on_conversation and state["thread"]:
                     on_conversation(state["thread"])
 
-        # Codex has no separate system prompt: the app-owned header leads every request.
-        stdin = f"{system}\n\n{prompt}"
+        # Codex has no separate system prompt: the app-owned header, if any, leads every request.
+        stdin = f"{system}\n\n{prompt}" if system else prompt
         try:
             code, out, err = self.runner.run(args, stdin, cwd, token, timeout, on_line=on_line)
         except RunTimeout:
@@ -319,7 +336,7 @@ class CodexAdapter:
         items = [e["item"] for e in events if e.get("type") == "item.completed" and isinstance(e.get("item"), dict)]
         for it in items:
             kind = it.get("type")
-            if kind in CODEX_ALLOWED_ITEMS:
+            if kind in CODEX_ALLOWED_ITEMS or (web_search and kind == "web_search"):
                 continue
             if kind == "mcp_tool_call" and (it.get("server"), it.get("tool")) in CODEX_HARMLESS_MCP:
                 continue
@@ -327,6 +344,10 @@ class CodexAdapter:
         if code != 0:
             raise ProviderError("failed", (err or "Codex failed").strip()[:300])
         messages = [it.get("text", "") for it in items if it.get("type") == "agent_message"]
+        if schema is None:
+            if not messages or not messages[-1].strip():
+                raise ProviderError("malformed", "Codex returned an empty answer")
+            return RemoteResult({"answer": messages[-1]}, thread or conversation_id)
         try:
             data = json.loads(messages[-1])
         except (IndexError, ValueError):

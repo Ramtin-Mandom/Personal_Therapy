@@ -35,6 +35,9 @@ class ReviewPage:
         clear(self.body)
         s = self.ctl.session()
         self.sid = s["id"] if s else None
+        if s and s.get("mode") == "yapping":
+            return self._para("This is a yapping session. Closing it writes nothing: no summary and no changes "
+                              "to your contexts or goals.", "Muted.TLabel")
         if s is None or s["state"] in ("draft", "open"):
             return self._show_open(s)
         if s["state"] == "reviewed":

@@ -3,13 +3,16 @@ import json
 from app import db
 
 PERSISTENCE = ("saved", "session_only")
+MODES = ("formal", "yapping")
 STATES = ("draft", "open", "ended", "reviewed")
 ROLES = ("user", "assistant", "journal")
 DELIVERIES = ("pending", "answered", "unanswered", "stopped", "reply", "journal")
 
-def create_session(conn, title, persistence) -> str:
+def create_session(conn, title, persistence, mode="formal") -> str:
     if persistence not in PERSISTENCE:
         raise ValueError(f"Persistence must be one of {PERSISTENCE}")
+    if mode not in MODES:
+        raise ValueError(f"Mode must be one of {MODES}")
     
     session_id = db.new_id()
     now = db.utc_now()
@@ -17,10 +20,10 @@ def create_session(conn, title, persistence) -> str:
         conn.execute(
             """
             INSERT INTO sessions (id, title, persistence, state, revision, 
-            created_utc, updated_utc, draft_text)
-            VALUES (?, ?, ?, 'draft', 0, ?, ?, '')
+            created_utc, updated_utc, draft_text, mode)
+            VALUES (?, ?, ?, 'draft', 0, ?, ?, '', ?)
             """,
-            (session_id, title, persistence, now, now)
+            (session_id, title, persistence, now, now, mode)
         )
     return session_id
 
@@ -64,6 +67,10 @@ def update_settings(conn, session_id, feeling, depth, approach):
             "UPDATE sessions SET feeling = ?, depth = ?, approach = ? WHERE id = ?",
             (feeling, depth, approach, session_id)
         )
+
+def set_yap_style(conn, session_id, style):
+    with conn:
+        conn.execute("UPDATE sessions SET yap_style = ? WHERE id = ?", (style, session_id))
 
 def set_state(conn, session_id, state):
     if state not in STATES:

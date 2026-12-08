@@ -61,9 +61,10 @@ class FakeProvider:
     def check(self):
         return providers.Availability(True, "", "fake 1.0")
 
-    def send(self, *, conversation_id, create, prompt, system, schema, cwd, token, timeout=300, on_conversation=None):
+    def send(self, *, conversation_id, create, prompt, system, schema, cwd, token, timeout=300, on_conversation=None,
+             web_search=False, effort=None):
         self.calls.append({"cid": conversation_id, "create": create, "prompt": prompt, "system": system,
-                           "cwd": cwd})
+                           "cwd": cwd, "schema": schema, "web_search": web_search})
         if self.block is not None:
             while not self.block.wait(0.01):
                 if token.cancelled:
@@ -163,6 +164,7 @@ def test_preview_contents_edit_remove_and_send_as_written(env):
     sent = provider.calls[0]
     assert sent["prompt"] == edited.render() and "Home" not in sent["prompt"]
     assert sent["system"] == __import__("app.remote_request", fromlist=["x"]).HEADER
+    assert sent["web_search"] is True and sent["schema"] is not None     # formal turns may search the web too
     turns = ctl.turns()
     assert turns[0]["text"] == "Jordan said I will fail the exam."      # the user's own turn as they wrote it
     assert turns[1]["text"] == "How did Jordan say it?"
@@ -249,6 +251,7 @@ def test_saved_session_resumes_its_conversation(tmp_path):
         remote_send(ctl2, "Back again.")
         assert provider.calls[-1]["cid"] == cid and provider.calls[-1]["create"] is False
         assert len(provider.conversations) == 1
+        assert provider.calls[-1]["web_search"] is True               # earlier sessions get web search too
     finally:
         ctl2.shutdown()
 

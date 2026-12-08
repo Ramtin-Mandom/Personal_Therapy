@@ -62,7 +62,6 @@ export function Sessions() {
               On your PC · {connection?.username} · {connection?.base}
             </Text>
           </View>
-          <Button label="Log out" variant="quiet" onPress={logout} />
         </View>
         <View style={styles.row}>
           <Button
@@ -99,7 +98,8 @@ export function Sessions() {
               {s.id === activeId ? ' · on Talk' : ''}
             </Text>
             <Text style={[styles.meta, { color: theme.textSecondary }]}>
-              {STATE_LABEL[s.state]} · {new Date(s.updated_utc).toLocaleString()}
+              {s.mode === 'yapping' ? `Yapping · ${s.state === 'reviewed' ? 'Closed' : STATE_LABEL[s.state]}` : STATE_LABEL[s.state]}{' '}
+              · {new Date(s.updated_utc).toLocaleString()}
             </Text>
             {s.summary ? (
               <Text numberOfLines={2} style={[styles.meta, { color: theme.textSecondary }]}>

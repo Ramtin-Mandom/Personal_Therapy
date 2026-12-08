@@ -1,6 +1,7 @@
 """Phone access across its boundaries: real HTTP on loopback, the login account and tokens, the bridge to the
 UI thread (played here by a loop thread), the controller with temporary storage and a fake local model runner.
 Synthetic conversations and credentials only."""
+import gc
 import json
 import threading
 import time
@@ -318,6 +319,8 @@ def window(tmp_path, monkeypatch):
     a.stop_phone_server()
     ctl.shutdown()
     root.destroy()
+    del a, root
+    gc.collect()      # free Tk objects on this (the main) thread, not later on a server thread: Tcl aborts on that
 
 
 def in_background(fn):
@@ -458,3 +461,211 @@ def test_undo_from_the_phone_restores_contexts(world):
     view = phone.call("GET", f"/api/sessions/{sid}")[1]
     assert view["commit"]["undone"] is True and view["commit"]["summary"] == "One question."
     assert phone.call("POST", f"/api/sessions/{sid}/undo", {})[0] == 400        # only once
+
+
+# ---------------------------------------------------------------- approach and settings from the phone
+
+def test_approach_for_new_and_open_sessions(world):
+    phone, ctl, _, _ = world
+    phone.login()
+    status, body, _ = phone.call("POST", "/api/sessions/new/messages",
+                                 {"text": "Hi", "feeling": "lost", "approach": "solution_focused"})
+    assert status == 200
+    sid = body["session_id"]
+    view = phone.wait_for(sid, lambda v: not v["busy"] and len(v["turns"]) == 2)
+    assert view["session"]["approach"] == "solution_focused"
+    assert json.loads(ctl.turns(sid)[0]["settings_json"])["approach"] == "solution_focused"
+    assert phone.call("POST", f"/api/sessions/{sid}/options", {"approach": "cbt"})[0] == 200
+    assert phone.call("GET", f"/api/sessions/{sid}")[1]["session"]["approach"] == "cbt"
+    assert phone.call("POST", f"/api/sessions/{sid}/options", {"approach": "made_up"})[0] == 400
+    assert phone.call("POST", "/api/sessions/new/messages",
+                      {"text": "Hi", "feeling": "lost", "approach": 3})[0] == 400
+
+
+def test_settings_default_approach_and_model(world):
+    from app import approaches
+    phone, ctl, _, _ = world
+    phone.on_ui(lambda: setattr(ctl, "available_models", ["qwen3.5:9b", "gemma4:12b"]))
+    phone.login()
+    status, s, _ = phone.call("GET", "/api/settings")
+    assert status == 200
+    assert [a["id"] for a in s["approaches"]] == [a.id for a in approaches.APPROACHES]
+    assert set(s["approaches"][0]) == {"id", "label", "term", "description"}     # no prompt instructions
+    assert s["default_approach"] == approaches.DEFAULT_ID and s["model"] == "qwen3.5:9b"
+    assert s["models"] == ["qwen3.5:9b", "gemma4:12b"]
+    status, s, _ = phone.call("POST", "/api/settings", {"default_approach": "narrative", "model": "gemma4:12b"})
+    assert status == 200 and s["default_approach"] == "narrative" and s["model"] == "gemma4:12b"
+    assert phone.on_ui(lambda: (ctl.pref("default_approach"), ctl.pref("model"))) == ("narrative", "gemma4:12b")
+    assert phone.call("POST", "/api/settings", {"model": "not-installed"})[0] == 400
+    assert phone.call("POST", "/api/settings", {"default_approach": "made_up"})[0] == 400
+    assert phone.on_ui(lambda: ctl.pref("model")) == "gemma4:12b"
+    # a new session from the phone without an approach starts with the default
+    sid = phone.call("POST", "/api/sessions/new/messages", {"text": "Hi", "feeling": "sad"})[1]["session_id"]
+    assert phone.call("GET", f"/api/sessions/{sid}")[1]["session"]["approach"] == "narrative"
+
+
+# ---------------------------------------------------------------- yapping from the phone
+
+def test_yapping_session_from_the_phone(world):
+    phone, ctl, _, _ = world
+    study = phone.on_ui(lambda: ctl.create_context("History class", "The late Republic."))
+    phone.login()
+    assert phone.call("POST", "/api/sessions/new/messages", {"text": "Hi", "mode": "chatty"})[0] == 400
+    assert phone.call("POST", "/api/sessions/new/messages",
+                      {"text": "Hi", "feeling": "sad", "style": "debate"})[0] == 400       # formal has no style
+    status, body, _ = phone.call("POST", "/api/sessions/new/messages",
+                                 {"text": "Was Caesar a tyrant?", "mode": "yapping", "style": "debate",
+                                  "context_ids": [study]})
+    assert status == 200                                                  # no feeling needed
+    sid = body["session_id"]
+    view = phone.wait_for(sid, lambda v: not v["busy"] and len(v["turns"]) == 2)
+    assert view["session"]["mode"] == "yapping" and view["session"]["style"] == "debate"
+    assert phone.call("GET", "/api/sessions")[1]["sessions"][0]["mode"] == "yapping"
+    assert phone.call("POST", f"/api/sessions/{sid}/options", {"style": "learn"})[0] == 200
+    assert phone.call("GET", f"/api/sessions/{sid}")[1]["session"]["style"] == "learn"
+    assert phone.call("POST", f"/api/sessions/{sid}/messages", {"text": "Hi", "mode": "formal"})[0] == 400
+    status, _, _ = phone.call("POST", f"/api/sessions/{sid}/end", {})
+    assert status == 200
+    view = phone.call("GET", f"/api/sessions/{sid}")[1]
+    assert view["session"]["state"] == "reviewed" and view["commit"] is None and view["review"] is None
+    assert phone.on_ui(lambda: ctl.context(study))["body"] == "The late Republic."
+    assert phone.call("POST", f"/api/sessions/{sid}/undo", {})[0] == 400               # nothing to undo
+    styles = phone.call("GET", "/api/settings")[1]["yapping_styles"]
+    assert [s["id"] for s in styles] == ["debate", "learn", "explore"]
+
+
+def test_formal_sessions_still_need_a_feeling_and_have_no_style(world):
+    phone, ctl, _, _ = world
+    phone.login()
+    sid = phone.call("POST", "/api/sessions/new/messages", {"text": "Hi", "feeling": "ready"})[1]["session_id"]
+    phone.wait_for(sid, lambda v: not v["busy"] and len(v["turns"]) == 2)
+    view = phone.call("GET", f"/api/sessions/{sid}")[1]
+    assert view["session"]["mode"] == "formal" and view["session"]["style"] is None
+    assert phone.call("POST", f"/api/sessions/{sid}/options", {"style": "debate"})[0] == 400
+
+
+# ---------------------------------------------------------------- remote-assisted turns from the phone
+
+@pytest.fixture
+def remote_world(tmp_path):
+    from test_remote_integration import FakeProvider
+    from app import providers
+    runner, provider = FakeRunner(), FakeProvider()
+    ctl = Controller(str(tmp_path), client=runner, secrets=MemoryStore(), adapters=lambda pid: provider)
+    ctl.set_remote_provider("claude-sonnet-5-5")
+    ctl.provider_status = {s.id: providers.Availability(True, "", "fake 1.0") for s in providers.SPECS}
+    bridge = Bridge()
+    api = PhoneApi(ctl)
+    ctl.listener = lambda e: (api.on_event(e), bridge.changed())
+    account = PhoneAccount(MemoryStore(), iterations=1000)
+    account.set("me", PASSWORD)
+    server = PhoneServer(api, bridge, account, host="127.0.0.1", port=0)
+    server.start()
+    stop = threading.Event()
+
+    def ui_thread():
+        while not stop.is_set():
+            bridge.drain()
+            ctl.jobs.drain()
+            time.sleep(0.005)
+
+    ui = threading.Thread(target=ui_thread, daemon=True)
+    ui.start()
+    phone = Phone(server.port)
+    phone.on_ui = lambda fn: bridge.call(fn)
+    phone.login()
+    yield phone, ctl, provider
+    server.stop()
+    stop.set()
+    ui.join(2)
+    ctl.shutdown()
+
+
+def test_phone_remote_turn_is_reviewed_on_the_phone_then_sent_by_the_pc(remote_world):
+    phone, ctl, provider = remote_world
+    study = phone.on_ui(lambda: ctl.create_context("History class", "The late Republic."))
+    status, s, _ = phone.call("GET", "/api/settings")
+    assert s["remote"]["provider"] and s["remote"]["available"] is True
+    status, body, _ = phone.call("POST", "/api/sessions/new/messages",
+                                 {"text": "Was Caesar a tyrant?", "mode": "yapping", "route": "remote",
+                                  "context_ids": [study]})
+    assert status == 200 and body["remote"] is True and body["turn_id"] is None
+    sid = body["session_id"]
+    view = phone.wait_for(sid, lambda v: v["remote"]["state"] == "review")
+    assert view["session"]["route"] == "remote" and view["remote"]["provider"]
+    sections = {sec["key"]: sec for sec in view["remote"]["request"]["sections"]}
+    assert "message" in sections and sections["message"]["removable"] is False
+    assert "context:" + study in sections and sections["context:" + study]["removable"] is True
+    assert view["remote"]["request"]["text"].endswith("Was Caesar a tyrant?")      # just the message, no workflow
+    assert provider.calls == []                                  # nothing sent before approval
+    # approve without the context block
+    status, body, _ = phone.call("POST", f"/api/sessions/{sid}/approve", {"remove": ["context:" + study]})
+    assert status == 200 and body["turn_id"]
+    view = phone.wait_for(sid, lambda v: not v["busy"] and len(v["turns"]) == 2)
+    assert "The late Republic." not in provider.calls[0]["prompt"]
+    assert [t["route"] for t in view["turns"]] == ["remote", "remote"]
+    assert view["remote"]["state"] is None
+    # the context was left out, so a request that includes it needs a new review
+    status, body, _ = phone.call("POST", f"/api/sessions/{sid}/messages", {"text": "And Augustus?"})
+    assert status == 200 and body["remote"] is True
+    phone.wait_for(sid, lambda v: v["remote"]["state"] == "review")
+    assert phone.call("POST", f"/api/sessions/{sid}/approve", {})[0] == 200
+    phone.wait_for(sid, lambda v: not v["busy"] and len(v["turns"]) == 4)
+    assert "The late Republic." in provider.calls[1]["prompt"] and provider.calls[1]["create"] is False
+    # the same sources again: no review, sent straight away
+    assert phone.call("POST", f"/api/sessions/{sid}/messages", {"text": "And Nero?"})[0] == 200
+    view = phone.wait_for(sid, lambda v: not v["busy"] and len(v["turns"]) == 6)
+    assert len(provider.calls) == 3 and view["remote"]["state"] is None
+
+
+def test_phone_can_decline_a_remote_request(remote_world):
+    phone, ctl, provider = remote_world
+    sid = phone.call("POST", "/api/sessions/new/messages",
+                     {"text": "Hello", "feeling": "ready", "route": "remote"})[1]["session_id"]
+    phone.wait_for(sid, lambda v: v["remote"]["state"] == "review")
+    status, body, _ = phone.call("POST", f"/api/sessions/{sid}/decline", {})
+    assert status == 200 and body["text"] == "Hello"
+    assert provider.calls == []
+    assert phone.on_ui(lambda: ctl.prepared) is None
+    assert phone.call("POST", f"/api/sessions/{sid}/approve", {})[0] in (400, 404)    # nothing waiting
+
+
+def test_phone_route_option_and_its_refusals(remote_world):
+    phone, ctl, _ = remote_world
+    sid = phone.call("POST", "/api/sessions/new/messages", {"text": "Hi", "feeling": "sad"})[1]["session_id"]
+    view = phone.wait_for(sid, lambda v: not v["busy"] and len(v["turns"]) == 2)
+    assert view["session"]["route"] == "local" and view["turns"][1]["route"] == "local"
+    assert phone.call("POST", f"/api/sessions/{sid}/options", {"route": "remote"})[0] == 200
+    assert phone.call("GET", f"/api/sessions/{sid}")[1]["session"]["route"] == "remote"
+    assert phone.call("POST", f"/api/sessions/{sid}/options", {"route": "moon"})[0] == 400
+    phone.on_ui(lambda: ctl.set_remote_provider(""))
+    status, body, _ = phone.call("POST", f"/api/sessions/{sid}/messages", {"text": "Hi"})
+    assert status == 400 and "provider" in body["error"]
+    assert phone.call("GET", "/api/settings")[1]["remote"]["available"] is False
+
+
+def test_remote_failure_reaches_the_phone(remote_world):
+    phone, ctl, provider = remote_world
+    from app import providers
+    provider.replies = [providers.ProviderError("unavailable", "Claude Code is not installed")]
+    sid = phone.call("POST", "/api/sessions/new/messages",
+                     {"text": "Hi", "mode": "yapping", "route": "remote"})[1]["session_id"]
+    phone.wait_for(sid, lambda v: v["remote"]["state"] == "review")
+    phone.call("POST", f"/api/sessions/{sid}/approve", {})
+    view = phone.wait_for(sid, lambda v: not v["busy"] and v["turns"] and v["turns"][-1]["delivery"] == "unanswered")
+    assert view["turns"][-1]["route"] == "remote"
+
+
+def test_window_leaves_phone_remote_reviews_to_the_phone(window):
+    from app.controller import Event
+    app = window
+    opened = []
+    app.conversation.on_remote_review = lambda: opened.append("review")
+    app.conversation.on_remote_failed = lambda message: opened.append("failed")
+    app.on_event(Event("remote_review", "", {"origin": "phone"}))
+    app.on_event(Event("remote_failed", "", {"origin": "phone", "message": "x"}))
+    app.root.update()
+    assert opened == []
+    app.on_event(Event("remote_review", "", {"origin": "pc"}))
+    app.root.update()
+    assert opened == ["review"]

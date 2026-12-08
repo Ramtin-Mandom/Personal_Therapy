@@ -20,14 +20,32 @@ This is a plan for a private, Windows-first desktop app. A conversation can be u
 2. Before the first send, and again whenever the destination changes or a new source is included, you review that request. You can remove a context or edit any part. Nothing is sent until you choose **Send**. **Show what was sent last** in the mode menu, and **What was sent** under each remote message, show the exact request later.
 3. Only that request reaches the provider. It runs through the provider's own app on this computer with every tool, plugin and integration turned off, in an empty folder, so it has no access to Reflection's database, files, credentials or Schedule Maxing.
 
-Names and details are not hidden from the provider: read the preview, and remove or edit anything you don't want to share. What earlier turns sent stays in the provider's conversation even if you later remove a context or tag. If you decline, nothing is sent and your words stay in the composer, where you can reply locally or write without a reply. Remote-assisted chat works even when the local model is unavailable; fixed rules then decide what the message needs.
+In every remote-assisted chat, formal or yapping, the provider may search the web to answer (its only tool), for example when you ask about current events or sources. What it searches for is up to the model, based on the conversation you approved. Names and details are not hidden from the provider: read the preview, and remove or edit anything you don't want to share. What earlier turns sent stays in the provider's conversation even if you later remove a context or tag. If you decline, nothing is sent and your words stay in the composer, where you can reply locally or write without a reply. Remote-assisted chat works even when the local model is unavailable; fixed rules then decide what the message needs.
 
 | Provider | What it keeps |
 | --- | --- |
-| Claude Opus 5.5 or Sonnet 5.5, medium effort, through Claude Code | Claude Code keeps a plaintext transcript of the conversation on this computer (under `.claude\projects` in your user folder) for 30 days by default so it can be resumed. Anthropic keeps it according to your account: on consumer plans 30 days, or up to five years if you allow your chats to be used for training; on commercial plans 30 days by default. |
+| Claude Opus 5.5 or Sonnet 5.5, medium effort (high in yapping sessions), through Claude Code | Claude Code keeps a plaintext transcript of the conversation on this computer (under `.claude\projects` in your user folder) for 30 days by default so it can be resumed. Anthropic keeps it according to your account: on consumer plans 30 days, or up to five years if you allow your chats to be used for training; on commercial plans 30 days by default. |
 | Codex GPT-6.2 Sol, medium reasoning, through the Codex app's command-line client | Codex keeps the conversation on this computer so it can be resumed. OpenAI's documentation does not state how long Codex conversations are kept or whether they are used for training when you sign in with ChatGPT, so Codex is not offered for session-only chats. |
 
 Each Reflection session has one provider conversation. Once something was sent, its provider stays fixed for that session, and reopening a saved session continues the same conversation. If that conversation can't be continued, the session becomes local only; the app never quietly starts a new one. **Session only** controls what Reflection stores; what happens on the provider's side depends on the provider. The help card works the same in every mode. A separate choice controls connecting to a hosted scheduler. Neither connection is required for journaling.
+
+## Yapping mode
+
+Some sessions are just for fun: you talk about educational, political or historical topics with the model, in a debate, learning or exploring way. Before the first message of a new session, choose **Mode: Formal** (a reflection session, as before) or **Mode: Yapping**, next to Storage. On the phone this choice is at the top of a new session on Talk. The mode is fixed once you send the first message, and every session from before modes existed is Formal.
+
+In a yapping session:
+- You don't pick a feeling. Under **Session options**, choose a **style** instead of a reflection approach:
+  - **Debate**: it takes a side and argues it, and pushes back on yours.
+  - **Learn**: it explains clearly, with examples, and checks you've got it.
+  - **Explore** (the default): it follows your curiosity and connects ideas.
+
+  You can change the style and depth during the session.
+- Add contexts under **Context** if you want background. They're sent as reference only and never changed. Goals aren't sent.
+- The model gets a short guide on laying out answers (the direct answer first, short paragraphs, one per person, book or period, accurate and fair on contested topics) plus the style and depth, and nothing about the app's workflow. In Debate it argues a side and says that it's arguing.
+- Replies come from the local model, or from Claude or Codex when you switch the session to **Remote-assisted** (bottom right of the composer), the same as in formal sessions. A remote yapping turn is just you and the model talking: the model gets the same short guide, style and depth, and is asked to list its sources at the end, and the request is your message as you wrote it, after any contexts you selected and earlier conversation the model hasn't seen, never your goals. The model may search the web to answer, thinks at high effort instead of medium, and its answer is plain text; links are moved to a Sources list at the end. You review it before the first send, and again whenever it would include something new.
+- Messages aren't routed (the local model doesn't read them first), so nothing goes to Dot and no goal changes are suggested, even if the remote answer tries to suggest some.
+- The safety rules are the same as in formal sessions: the help card for danger cues, and no diagnosis or medication advice.
+- **Close session** writes nothing: no summary, no commit, and no changes to contexts or goals, so there's nothing to undo. The transcript stays saved (unless the session is session-only), and **Continue session** reopens it.
 
 ## Ending and continuing a session
 
@@ -93,6 +111,8 @@ Dot (`Dot`) is your scheduling assistant in Slack. Ask for it in the middle of a
 
 How it works: the local model sees that the message has a request for Dot (step 1 above). The answering model (Claude or Codex in a remote-assisted chat, the local model in a local chat) writes its answer and, separately, the message for Dot, in the user's voice with only what Dot needs: what, when, how long. The app splits the two, shows the answer, and posts exactly the Dot part, as you, to your Slack DM with Dot: never the conversation, contexts, goals or notes. A **Message for Dot** card under the answer shows that text and how the send went. Reflection doesn't read Slack.
 
+**Known issue (2026-12-07):** Dot doesn't act on messages the app posts. A message posted through Slack's API reaches Dot's DM (or a channel, where a test @mention also arrived) and shows as written by you, but Slack marks it as sent by an app, and Dot ignores app-posted messages: it only starts a turn for messages you type. So **Sent to Dot** means Slack delivered it, not that Dot acted on it. Until Dot accepts messages from your Reflection Slack app (a change in Dot's own backend: allow messages from your user ID posted through that app), use **Copy and open Slack** on the card and paste the message yourself.
+
 Each message for Dot is sent once: a sent card can't be sent again, and a second click while it is on its way is ignored. The card shows one of:
 - **Sent**: Slack confirmed the message in your DM with Dot.
 - **Not sent**: Slack refused or couldn't be reached; **Try again** sends it.
@@ -116,22 +136,25 @@ If the answer leaves out the message for Dot, your own words that asked for it a
 ## Phone access
 
 Use Reflection from the phone app (`android-app/`) while everything stays on this computer. After logging in, the phone works on the PC's data:
-- **Talk**: chat with the local model, with feeling, depth and contexts under **Session options**, and **End session**.
+- **Talk**: chat with the local model, with feeling, depth, reflection approach and contexts under **Session options**, and **End session**.
 - **Sessions**: your saved sessions by name. Open one to continue it on Talk, or start a **New session**.
 - **Goals**: your active goals and contexts. Tick a milestone to mark it met.
 - **Summary**: what End session saved, with **Undo changes to contexts and goals**, **Continue session** and **New session**.
+- **Settings**: the PC's default reflection approach for new sessions, the local model (one of those installed in Ollama on the PC), and **Log out**.
 
 End session runs the same commit as on the PC. The phone keeps nothing: the login and everything it fetched are kept in memory only, and are gone when the app closes.
 
 **Setup on the PC:** Settings → **Phone access** → enter a username and a password (at least 8 characters, typed twice) → **Create account** → **Start phone server**. The section shows the address to type into the phone, for example `http://192.168.1.20:8765`. Windows may ask whether to allow Reflection on private networks the first time; allow it. **Stop phone server** logs every phone out, and so does closing the app.
 
-**On the phone:** the app opens on the login screen. Enter that address, the username and the password, then **Log in**. **Log out** is on the Sessions tab.
+**On the phone:** the app opens on the login screen. Enter that address, the username and the password, then **Log in**. **Log out** is on the Settings tab.
 
 Good to know:
 - Only someone with the password can connect. Five wrong passwords from one address, or 30 in total, block logins for 10 minutes. A login lasts 12 hours, or until you stop the server or change the password.
 - The password is stored as a salted PBKDF2 hash in Windows Credential Manager (`Reflection:phone_account`), never in the database, exports or backups.
 - The connection is plain HTTP, so use it on your own Wi-Fi. From elsewhere, put the PC and the phone on an encrypted private network such as [Tailscale](https://tailscale.com) and use the PC's Tailscale address. Don't forward the port on your router.
-- The phone sees saved sessions only; session-only chats stay on the PC. Phone replies always come from the local model, since remote-assisted sends need the reviewed preview on the PC. Goal-change cards, completing a goal, and editing goals or contexts happen on the PC.
+- The phone sees saved sessions only; session-only chats stay on the PC.
+- **Remote models from the phone.** Under Session options → **Replies from**, choose **Local model on your PC** or **Remote** (the provider chosen on the PC under Settings → Providers). For a remote turn, the PC builds the request exactly as it does for its own messages. When it needs your review (the first send, or when it would include something new), the request appears on the phone: leave out any context, goal or earlier-conversation block, then **Send** or **Cancel**. Cancel returns the message to the composer, and nothing is sent. Then the PC sends the request to Claude or Codex and the reply appears as usual. The PC window doesn't open its own review for requests from the phone.
+- Goal-change cards, completing a goal, and editing goals or contexts happen on the PC. So do the settings that hold credentials or touch files: Phone access, Send to Dot, remote providers, export, backup and restore.
 - When the phone talks in a session, the PC window switches to that session, so both show the same chat. One reply is prepared at a time across the PC and the phone.
 
 **Check it yourself:** start the phone server, log in from the phone on the same Wi-Fi, open a session on the Sessions tab, send a message on Talk and wait for the reply. The PC window shows the same turns. Then **End session** on the phone. The summary appears on the Summary tab, and the session shows as saved on the PC with its context updates. Tick a milestone on Goals, and the PC's progress panel shows it.

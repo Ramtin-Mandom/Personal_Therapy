@@ -20,7 +20,19 @@ export function Summary() {
   const backToTalk = () => router.navigate('/');
 
   let content;
-  if (!activeId || !view || state === 'open' || state === 'draft') {
+  if (view?.session.mode === 'yapping') {
+    content = (
+      <View style={styles.group}>
+        <Text style={[styles.body, { color: theme.text }]}>
+          This is a yapping session. Closing it writes nothing: no summary and no changes to your contexts
+          or goals.
+        </Text>
+        <View style={styles.row}>
+          <Button label="Back to conversation" variant="quiet" onPress={backToTalk} />
+        </View>
+      </View>
+    );
+  } else if (!activeId || !view || state === 'open' || state === 'draft') {
     content = (
       <View style={styles.group}>
         <Text style={[styles.body, { color: theme.text }]}>

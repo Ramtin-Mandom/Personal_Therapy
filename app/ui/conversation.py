@@ -2,7 +2,7 @@
 import tkinter as tk
 from tkinter import ttk
 
-from app import approaches, providers, safety
+from app import approaches, providers, safety, yapping
 from app.domain import Depth, Feeling
 from app.ui import remote_preview
 from app.ui.layout import composer_lines
@@ -10,6 +10,7 @@ from app.ui.widgets import Tooltip, WrapLabel
 
 MAX_COLUMN = 720
 STORAGE_LABELS = {"saved": "Saved on device", "session_only": "Session only"}
+MODE_LABELS = {"formal": "Formal", "yapping": "Yapping"}
 STATUS_TEXT = {"unavailable": "Local model unavailable. You can still write without a reply.",
                "model_missing": "The selected local model is not installed. Choose one in Settings.",
                "checking": "Checking the local model…", "ready": ""}
@@ -71,8 +72,9 @@ class ConversationPage:
         self.ended_lbl.pack(side="left", fill="x", expand=True, padx=t.s(12), pady=t.s(10))
         self.continue_btn = ttk.Button(self.ended_bar, text="Continue session", style="Accent.TButton",
                                        command=self.continue_session)
-        ttk.Button(self.ended_bar, text="Open session summary",
-                   command=lambda: app.show_page("summary")).pack(side="right", padx=t.s(12), pady=t.s(8))
+        self.summary_btn = ttk.Button(self.ended_bar, text="Open session summary",
+                                      command=lambda: app.show_page("summary"))
+        self.summary_btn.pack(side="right", padx=t.s(12), pady=t.s(8))
 
         self.storage_row = t.frame(self.composer_col)
         ttk.Label(self.storage_row, text="Storage:", style="Muted.TLabel").pack(side="left")
@@ -80,6 +82,13 @@ class ConversationPage:
         for value, label in STORAGE_LABELS.items():
             ttk.Radiobutton(self.storage_row, text=label, value=value, variable=self.storage_var,
                             command=self._storage_changed).pack(side="left", padx=(t.s(8), 0))
+        # Mode: formal (reflection) or yapping (topics for fun, nothing written at the end). Fixed once written.
+        ttk.Label(self.storage_row, text="Mode:", style="Muted.TLabel").pack(side="left", padx=(t.s(16), 0))
+        self.mode_var = tk.StringVar(value="formal")
+        for value, label in MODE_LABELS.items():
+            ttk.Radiobutton(self.storage_row, text=label, value=value, variable=self.mode_var,
+                            command=self._mode_changed).pack(side="left", padx=(t.s(8), 0))
+        self.style_var = tk.StringVar(value=yapping.DEFAULT_STYLE)
         self.setup_lbl = ttk.Label(self.storage_row, style="Muted.TLabel")
         self.setup_lbl.pack(side="right")
 
@@ -203,17 +212,24 @@ class ConversationPage:
             m.add_radiobutton(label=d.label, value=d.value, variable=self.depth_var,
                               command=lambda: self._settings_changed(depth=Depth(self.depth_var.get())))
         m.add_separator()
-        current = approaches.resolve(self.approach_var.get())
-        m.add_cascade(label=f"Reflection approach: {current.label}", menu=self.approach_menu)
-        am = self.approach_menu
-        am.delete(0, "end")
-        am.add_command(label="Guided reflection approaches · for your next message", state="disabled")
-        for a in approaches.APPROACHES:
-            am.add_radiobutton(label=a.label, accelerator=a.term, value=a.id, variable=self.approach_var,
-                               command=lambda: self._settings_changed(approach=self.approach_var.get()))
+        yap = self.ctl.current.mode == "yapping"
+        if yap:
+            m.add_command(label="Yapping style · for your next message", state="disabled")
+            for s in yapping.STYLES:
+                m.add_radiobutton(label=s.label, accelerator=s.description, value=s.id, variable=self.style_var,
+                                  command=lambda: self._settings_changed(style=self.style_var.get()))
+        else:
+            current = approaches.resolve(self.approach_var.get())
+            m.add_cascade(label=f"Reflection approach: {current.label}", menu=self.approach_menu)
+            am = self.approach_menu
+            am.delete(0, "end")
+            am.add_command(label="Guided reflection approaches · for your next message", state="disabled")
+            for a in approaches.APPROACHES:
+                am.add_radiobutton(label=a.label, accelerator=a.term, value=a.id, variable=self.approach_var,
+                                   command=lambda: self._settings_changed(approach=self.approach_var.get()))
         if self.app.progress_undocked():
             m.add_separator()
-            m.add_command(label="End session", command=self.end_session)
+            m.add_command(label="Close session" if yap else "End session", command=self.end_session)
 
     def _build_feeling_menu(self):
         m = self.feeling_menu
@@ -326,8 +342,13 @@ class ConversationPage:
         storage = STORAGE_LABELS[cur.persistence]
         if s and s["state"] == "draft":
             storage += " · Draft"
+        if cur.mode == "yapping":
+            storage += f" · Yapping: {yapping.resolve(cur.settings.style).label}"
         self.storage_lbl.configure(text=storage)
         self.storage_var.set(cur.persistence)
+        self.mode_var.set(cur.mode)
+        yap = cur.mode == "yapping"
+        self.style_var.set(cur.settings.style or yapping.DEFAULT_STYLE)
         self.depth_var.set(cur.settings.depth.value)
         self.approach_var.set(cur.settings.approach)
         self.feeling_var.set(cur.settings.feeling.value if cur.settings.feeling else "")
@@ -340,7 +361,13 @@ class ConversationPage:
             self.storage_row.pack_forget()
             self.feeling_btn.master.pack_forget()
             self.ended_bar.pack(fill="x", before=self.status_lbl)
-            if s["state"] == "reviewed":
+            if s["state"] == "reviewed" and yap:
+                self.ended_lbl.configure(text="This yapping session is closed. Nothing was written to your "
+                                              "contexts or goals. Continue it to keep talking.")
+                self.summary_btn.pack_forget()
+                self.continue_btn.pack(side="right", pady=self.theme.s(8))
+            elif s["state"] == "reviewed":
+                self.summary_btn.pack(side="right", padx=self.theme.s(12), pady=self.theme.s(8))
                 self.ended_lbl.configure(text="This session is saved. Continue it to keep talking; what was "
                                               "saved stays saved.")
                 self.continue_btn.pack(side="right", pady=self.theme.s(8))
@@ -353,12 +380,18 @@ class ConversationPage:
             self.ctx_row.pack(fill="x", before=self.status_lbl)
             self.input.pack(fill="x", pady=(self.theme.s(6), self.theme.s(6)), after=self.ctx_row)
             self.feeling_btn.master.pack(fill="x", after=self.input)
+            if yap:
+                self.feeling_btn.pack_forget()                # yapping needs no feeling
+            elif not self.feeling_btn.winfo_manager():
+                self.feeling_btn.pack(side="left")
             if cur.id is None:
                 self.storage_row.pack(fill="x", before=self.ctx_row, pady=(0, self.theme.s(6)))
                 self.setup_lbl.configure(text=self._setup_text())
             else:
                 self.storage_row.pack_forget()
-        self.end_btn.configure(state="normal" if s and s["state"] == "open" else "disabled")
+        self.end_btn.configure(text="Close session" if yap else "End session",
+                               state="normal" if s and s["state"] == "open" else "disabled")
+        self.frame.after_idle(self._build_options_menu)   # the mode decides between approaches and styles
         if not keep_input:
             self._set_input(s["draft_text"] if s and not ended else "")
         self.render_transcript()
@@ -485,6 +518,17 @@ class ConversationPage:
         start = txt.index("end-1c")
         txt.image_create("end", image=self.theme.image("welcome-chat"))
         txt.tag_add("center", start, "end")
+        if self.ctl.current.mode == "yapping":
+            txt.insert("end", "\nWhat shall we talk about?\n", "intro_title")
+            style = yapping.resolve(self.ctl.current.settings.style)
+            where = (f"You review each request, then it goes to {self._route_label().split(' · ')[-1]}."
+                     if self.ctl.current.route == "remote" else "Replies come from the model on this computer; "
+                     "switch to Remote-assisted below for a stronger model.")
+            txt.insert("end", "Yapping: pick any educational, political or historical topic and talk it through "
+                              f"for fun. Style: {style.label}. {style.description} Change it under Session "
+                              f"options. Add a context if you want background. {where} Closing the session "
+                              "writes nothing to your contexts or goals.\n", "intro")
+            return
         txt.insert("end", "\nHow are you feeling?\n", "intro_title")
         if self.ctl.model_status in ("unavailable", "model_missing"):
             intro = ("Choose a feeling below, then write. The local model is not available right now, "
@@ -926,6 +970,19 @@ class ConversationPage:
         if self.input.winfo_ismapped():
             self.input.focus_set()
 
+    def _mode_changed(self):
+        try:
+            self.ctl.set_mode(self.mode_var.get())
+        except ValueError:
+            self.mode_var.set(self.ctl.current.mode)
+            return
+        self.refresh(keep_input=True)
+        if self.ctl.current.mode == "yapping":
+            self.app.announce("Yapping: talk about any topic for fun. Nothing is written to your contexts or "
+                              "goals when you close it.")
+        else:
+            self.app.announce("Formal: a reflection session, saved to your contexts and goals when it ends.")
+
     def _storage_changed(self):
         try:
             self.ctl.set_persistence(self.storage_var.get())
@@ -938,19 +995,26 @@ class ConversationPage:
         self._update_feeling_button()
         if self.ctl.current.id is None:
             self.setup_lbl.configure(text=self._setup_text())
-        if "approach" in changes:
+        if "approach" in changes or "style" in changes:
             self.frame.after_idle(self._build_options_menu)   # not while its own menu entry is running
+            if "style" in changes:
+                self.frame.after_idle(lambda: self.refresh(keep_input=True))
         if "feeling" in changes:
             self.focus_composer()
             self.app.announce(f"Feeling set to {changes['feeling'].label}")
         elif "approach" in changes:
             label = approaches.resolve(changes["approach"]).label
             self.app.announce(f"Reflection approach set to {label} for your next message")
+        elif "style" in changes:
+            self.app.announce(f"Yapping style set to {yapping.resolve(changes['style']).label} for your next "
+                              "message")
         else:
             self.app.announce("Session options updated for the next reply")
 
     def _setup_text(self):
         s = self.ctl.current.settings
+        if self.ctl.current.mode == "yapping":
+            return f"{s.depth.label} · {yapping.resolve(s.style).label}"
         return f"{s.depth.label} · {approaches.resolve(s.approach).label}"
 
     # ================================================================ intents
@@ -963,7 +1027,7 @@ class ConversationPage:
         if not text.strip():
             self.app.announce("Write a message first")
             return
-        if self.ctl.current.settings.feeling is None:
+        if self.ctl.current.settings.feeling is None and self.ctl.current.mode != "yapping":
             self.app.announce("Choose how you're feeling before the first reply. You can also write without "
                               "a reply.")
             self.feeling_btn.focus_set()
@@ -1083,6 +1147,9 @@ class ConversationPage:
         self._set_input("")
         self.refresh()
         self.app.sessions.refresh()
+        if self.ctl.current.mode == "yapping":
+            self.app.announce("Yapping session closed. Nothing was written to your contexts or goals.")
+            return
         self.app.show_page("summary")
         self.app.pump()
 

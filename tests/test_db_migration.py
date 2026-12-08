@@ -39,7 +39,7 @@ def make_v1(path, with_goal=True):
 
 
 def test_fresh_database_is_version_4(conn):
-    assert db.schema_version(conn) == db.SCHEMA_VERSION == 4
+    assert db.schema_version(conn) == db.SCHEMA_VERSION == 5
     assert "session_commits" in tables(conn)
     assert NEW_TABLES <= tables(conn)
     assert {"route", "provider", "provider_conversation", "provider_state", "context_ids",
@@ -57,7 +57,7 @@ def test_v1_file_migrates_and_keeps_history(tmp_path):
     make_v1(path)
     conn = db.connect(path)
     try:
-        assert db.schema_version(conn) == 4
+        assert db.schema_version(conn) == 5
         assert NEW_TABLES | {"session_commits"} <= tables(conn)
         s = conn.execute("SELECT * FROM sessions WHERE id = 's1'").fetchone()
         assert (s["title"], s["approach"], s["route"], s["context_ids"], s["provider_state"]) == \
@@ -94,7 +94,7 @@ def test_migration_runs_once(tmp_path):
     make_v1(path)
     db.connect(path).close()
     conn = db.connect(path)
-    assert db.schema_version(conn) == 4
+    assert db.schema_version(conn) == 5
     assert conn.execute("SELECT COUNT(*) FROM contexts").fetchone()[0] == 1
     conn.close()
 
@@ -143,7 +143,7 @@ def test_v2_file_gains_committed_seq(tmp_path, monkeypatch):
         c.close()
     conn = db.connect(path)
     try:
-        assert db.schema_version(conn) == 4
+        assert db.schema_version(conn) == 5
         seqs = dict(conn.execute("SELECT id, committed_seq FROM sessions").fetchall())
         assert seqs == {"s1": 1, "s2": 0}            # only reviewed sessions count as covered
         assert os.path.exists(path + ".v2.bak")

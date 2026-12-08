@@ -93,7 +93,8 @@ class Provider:
     def check(self):
         return providers.Availability(True, "", "fake")
 
-    def send(self, *, conversation_id, create, prompt, system, schema, cwd, token, timeout=300, on_conversation=None):
+    def send(self, *, conversation_id, create, prompt, system, schema, cwd, token, timeout=300, on_conversation=None,
+             web_search=False, effort=None):
         self.calls.append(prompt)
         reply = self.replies.pop(0) if self.replies else {"answer": "Okay.", "dot": "", "proposals": []}
         return providers.RemoteResult(reply, conversation_id)

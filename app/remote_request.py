@@ -5,11 +5,16 @@ instructions; every user-derived part is a separate, labelled DATA block, as the
 router (`app/router.py`) found a request for Dot or a change to goals, an APP REQUEST section says what to
 include. The preview shows exactly `render()`, and the user can remove or edit blocks before anything is
 sent. Consent is bound to the destination and the set of sources (see `needs_review`).
+
+A yapping session (`app/yapping.py`) is just the user talking with the provider: the system prompt is only the
+style and depth, and there is no answer format. The request is the message as written, after any selected
+contexts and earlier conversation the provider has not seen, and the answer is plain text. Only when the
+safety checks flag the message does a one-line app note come first. Every remote turn may search the web.
 """
 import dataclasses
 from dataclasses import dataclass, field
 
-from app import approaches, prompts, router
+from app import approaches, prompts, router, yapping
 from app.context import topic_words
 
 HEADER_VERSION = "remote-5"
@@ -73,6 +78,7 @@ class OutboundRequest:
     turn_ref: str
     sections: tuple
     labels: dict = field(default_factory=dict)
+    kind: str = "reflection"            # reflection or yapping: which header and title the request uses
 
     def section(self, key):
         return next((s for s in self.sections if s.key == key), None)
@@ -107,6 +113,8 @@ class OutboundRequest:
         return dataclasses.replace(self, sections=tuple(sections))
 
     def render(self):
+        if self.kind == "yapping":
+            return self._render_plain()
         parts = [f"REFLECTION REQUEST {HEADER_VERSION} · turn {self.turn_ref}"]
         for s in self.sections:
             if s.key == "settings":
@@ -115,6 +123,20 @@ class OutboundRequest:
                 parts.append(f"APP REQUEST (from the app)\n{s.text}")
             else:
                 parts.append(f"<<DATA {s.title}>>\n{s.text}\n<<END DATA>>")
+        return "\n\n".join(parts)
+
+    def _render_plain(self):
+        """A yapping request reads like a chat message: no title, settings or DATA markers."""
+        parts = []
+        for s in self.sections:
+            if s.key == "settings":
+                parts.append(f"(Note from the app: {s.text})")
+            elif s.key.startswith("context:"):
+                parts.append(f"Background, {s.title.split(': ', 1)[-1]}:\n{s.text}")
+            elif s.key == "history":
+                parts.append(f"Earlier in this conversation:\n{s.text}")
+            else:
+                parts.append(s.text)
         return "\n\n".join(parts)
 
 
@@ -130,6 +152,28 @@ def settings_text(settings, flags=()):
     if "medical" in flags:
         lines.append("- The latest message asks about diagnosis or medication. Follow the medical rule.")
     return "\n".join(lines)
+
+
+def build_yapping(settings, flags, turn_ref, message, contexts, history):
+    """A yapping request: the message as written, after any selected contexts and unseen earlier conversation.
+    No goals, no session settings and no answer format: the style and depth go to the provider as its system
+    prompt (`header_for`), not in the request. `settings` is unused here."""
+    r = build(settings, flags, turn_ref, message, contexts, [], history)
+    note = yapping.safety_note(flags)
+    sections = tuple(dataclasses.replace(s, text=note) if s.key == "settings"
+                     else dataclasses.replace(s, title=s.title.replace(" context: ", " background context: "))
+                     if s.key.startswith("context:") else s
+                     for s in r.sections if s.key != "settings" or note)
+    if r.section("history"):
+        sections = tuple(dataclasses.replace(s, text=s.text.replace("Reflection: ", "You: ").replace(
+            "User (journal note): ", "Me (a note): ").replace("User: ", "Me: ")) if s.key == "history" else s
+            for s in sections)
+    return dataclasses.replace(r, sections=sections, kind="yapping")
+
+
+def header_for(kind, settings=None):
+    """The system prompt: the reflection header, or for yapping only the style and depth (`yapping.instructions`)."""
+    return yapping.instructions(settings, web=True) if kind == "yapping" else HEADER
 
 
 def relevant_goals(goals, message, limit=3):

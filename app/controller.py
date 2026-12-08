@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 
 from app import approaches, backup, db, deletion, export_data, export_format, goals_repo, memory_repo, prompts, safety
-from app import contexts_repo, dictation, providers, router, secret_store, session_commit, slack_dot
+from app import contexts_repo, dictation, providers, router, secret_store, session_commit, slack_dot, yapping
 from app import proposals as proposals_mod
 from app import sessions_repo as srepo
 from app.context import select_recent_turns
@@ -49,6 +49,7 @@ class Current:
     id: str | None = None
     route: str = "local"                          # local or remote (remote-assisted)
     context_ids: list = field(default_factory=list)   # reusable contexts selected for this session
+    mode: str = "formal"                          # formal (reflection) or yapping (app/yapping.py)
 
 
 class Controller(PlanningMixin, RemoteChatMixin, RoutingMixin, DotMixin, DictationMixin):
@@ -169,9 +170,11 @@ class Controller(PlanningMixin, RemoteChatMixin, RoutingMixin, DotMixin, Dictati
         s = srepo.get_session(self.conn_for(session_id), session_id)
         if s is None:
             raise KeyError(session_id)
+        mode = s.get("mode") or "formal"
         settings = SessionSettings(Feeling(s["feeling"]) if s["feeling"] else None, Depth(s["depth"]),
-                                   approaches.resolve(s["approach"]).id)
-        self.current = Current(s["persistence"], settings, s["id"])
+                                   approaches.resolve(s["approach"]).id,
+                                   yapping.resolve(s.get("yap_style")).id if mode == "yapping" else None)
+        self.current = Current(s["persistence"], settings, s["id"], mode=mode)
         ids = json.loads(s.get("context_ids") or "[]")
         self.current.context_ids = [c["id"] for c in contexts_repo.get_many(self.store, ids)]
         self.current.route = "remote" if s.get("route") == "remote" and s.get("provider_state") != "blocked" else "local"
@@ -199,13 +202,25 @@ class Controller(PlanningMixin, RemoteChatMixin, RoutingMixin, DotMixin, Dictati
             raise ValueError(persistence)
         self.current.persistence = persistence
 
+    def set_mode(self, mode):
+        """Formal or yapping. Like storage, the mode can be chosen only before the session has a row."""
+        if self.current.id is not None:
+            raise ValueError("the mode is fixed once a session has content")
+        if mode not in yapping.MODES:
+            raise ValueError(f"unknown session mode: {mode!r}")
+        self.current.mode = mode
+        style = yapping.DEFAULT_STYLE if mode == "yapping" else None
+        self.current.settings = self.current.settings.replace(style=style)
+
     def _ensure_row(self):
         if self.current.id is None:
             conn = self._conn_for_persistence(self.current.persistence)
             title = session_title(datetime.now(), self._all_titles())
-            sid = srepo.create_session(conn, title, self.current.persistence)
+            sid = srepo.create_session(conn, title, self.current.persistence, self.current.mode)
             s = self.current.settings
             srepo.update_settings(conn, sid, s.feeling.value if s.feeling else None, s.depth.value, s.approach)
+            if s.style:
+                srepo.set_yap_style(conn, sid, s.style)
             srepo.set_route(conn, sid, self.current.route)
             srepo.set_context_ids(conn, sid, self.current.context_ids)
             self.current.id = sid
@@ -230,17 +245,27 @@ class Controller(PlanningMixin, RemoteChatMixin, RoutingMixin, DotMixin, Dictati
                 return True
         return False
 
-    def set_settings(self, feeling=None, depth=None, approach=None):
+    def set_settings(self, feeling=None, depth=None, approach=None, style=None):
         """Changes the current session's controls. They apply from the next message sent; a reply already
-        being prepared keeps the settings captured with its turn. `approach` is an ID from app.approaches."""
+        being prepared keeps the settings captured with its turn. `approach` is an ID from app.approaches;
+        `style` an ID from app.yapping, for yapping sessions only."""
         if approach is not None and not approaches.is_known(approach):
             raise ValueError(f"unknown reflection approach: {approach!r}")
-        changes = {k: v for k, v in (("feeling", feeling), ("depth", depth), ("approach", approach)) if v}
+        if style is not None:
+            if self.current.mode != "yapping":
+                raise ValueError("only yapping sessions have a style")
+            if not yapping.is_known(style):
+                raise ValueError(f"unknown yapping style: {style!r}")
+        changes = {k: v for k, v in (("feeling", feeling), ("depth", depth), ("approach", approach),
+                                     ("style", style)) if v}
         self.current.settings = self.current.settings.replace(**changes)
         if self.current.id:
             s = self.current.settings
-            srepo.update_settings(self.conn_for(self.current.id), self.current.id,
-                                  s.feeling.value if s.feeling else None, s.depth.value, s.approach)
+            conn = self.conn_for(self.current.id)
+            srepo.update_settings(conn, self.current.id, s.feeling.value if s.feeling else None, s.depth.value,
+                                  s.approach)
+            if s.style:
+                srepo.set_yap_style(conn, self.current.id, s.style)
 
     def rename(self, session_id, title):
         srepo.rename_session(self.conn_for(session_id), session_id, title)
@@ -264,7 +289,7 @@ class Controller(PlanningMixin, RemoteChatMixin, RoutingMixin, DotMixin, Dictati
         text = text.strip()
         if not text:
             raise ValueError("empty message")
-        if self.current.settings.feeling is None:
+        if self.current.settings.feeling is None and self.current.mode != "yapping":
             raise ValueError("choose a feeling before the first reply")
         if self.pending is not None or self.preparing is not None:
             raise RuntimeError("a reply is already being prepared")
@@ -328,6 +353,9 @@ class Controller(PlanningMixin, RemoteChatMixin, RoutingMixin, DotMixin, Dictati
             flags.add("danger")
         if safety.medical_request(user_text):
             flags.add("medical")
+        if (srepo.get_session(conn, sid) or {}).get("mode") == "yapping":
+            return self._request_yapping_reply(sid, tid, all_turns[idx]["settings_json"], selected, omitted,
+                                               settings, flags)
         # Context is the selected contexts and the goals in view (those linked to them, or the pinned goal).
         contexts = self.selected_contexts()
         goals = self.goal_details(self.goals_in_view(), notes=0)
@@ -403,6 +431,56 @@ class Controller(PlanningMixin, RemoteChatMixin, RoutingMixin, DotMixin, Dictati
         token = self.jobs.submit(work, done, failed, cancelled)
         self.pending = (sid, tid, token)
 
+    def _request_yapping_reply(self, sid, tid, settings_json, selected, omitted, settings, flags):
+        """A yapping reply: one plain answer from the local model, never routed (no Dot, no goal changes).
+        The selected contexts are optional background; goals aren't sent."""
+        messages = yapping.chat_messages(settings, selected, flags=flags, omitted=omitted,
+                                         contexts=self.selected_contexts())
+        limits = yapping.reply_limits(settings)
+        model = self.pref("model")
+
+        def work(token):
+            text, _ = self.client.chat(model, messages, limits.num_predict, token)
+            if looks_like_tool_request(text):
+                raise ModelError("malformed", "the model asked to run a tool")
+            try:
+                text = sanitize_reply(text, limits.max_chars)
+            except ReplyError as e:
+                if "danger" in flags:
+                    return safety.SAFETY_FALLBACK
+                raise ModelError("malformed", "the model returned no text") from e
+            return safety.MEDICAL_FALLBACK if safety.unsafe_medical_reply(text) else text
+
+        def done(text):
+            self.pending = None
+            c = self.conn_for(sid)
+            if srepo.get_session(c, sid) is None:
+                return
+            srepo.add_turn(c, sid, "assistant", text, settings_json, "reply")
+            srepo.set_turn_delivery(c, tid, "answered")
+            self.listener(Event("reply", sid, {"turn_id": tid, "proposals": 0}))
+
+        def failed(exc):
+            self.pending = None
+            c = self.conn_for(sid)
+            if srepo.get_session(c, sid) is not None:
+                srepo.set_turn_delivery(c, tid, "unanswered")
+            code = exc.code if isinstance(exc, ModelError) else "failed"
+            if code in ("unavailable", "model_missing"):
+                self.model_status = code
+                self.listener(Event("model_status"))
+            self.listener(Event("reply_failed", sid, {"turn_id": tid, "code": code}))
+
+        def cancelled():
+            self.pending = None
+            c = self.conn_for(sid)
+            if srepo.get_session(c, sid) is not None:
+                srepo.set_turn_delivery(c, tid, "stopped")
+            self.listener(Event("reply_stopped", sid, {"turn_id": tid}))
+
+        token = self.jobs.submit(work, done, failed, cancelled)
+        self.pending = (sid, tid, token)
+
     # ------------------------------------------------------------------ end session: a commit
     def end_session(self, final_journal_text=""):
         """Pauses the transcript and has the local model write the commit for what came after the last one: a
@@ -417,6 +495,10 @@ class Controller(PlanningMixin, RemoteChatMixin, RoutingMixin, DotMixin, Dictati
             raise ValueError("nothing to end")
         conn = self.conn_for(sid)
         srepo.set_draft(conn, sid, "")
+        if srepo.get_session(conn, sid).get("mode") == "yapping":
+            # Closing a yapping session writes nothing: no summary, no commit, no model call.
+            srepo.set_state(conn, sid, "reviewed")
+            return srepo.bump_revision(conn, sid)
         srepo.set_state(conn, sid, "ended")
         revision = srepo.bump_revision(conn, sid)
         self.start_draft(sid, revision)

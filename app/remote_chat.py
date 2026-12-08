@@ -20,16 +20,19 @@ import os
 import uuid
 from dataclasses import dataclass
 
-from app import db, goals_repo, providers, remote_request, router, safety
+from app import db, goals_repo, providers, remote_request, router, safety, yapping
 from app import proposals as proposals_mod
 from app import sessions_repo as srepo
 from app.context import select_recent_turns
+from app.domain import SessionSettings
 from app.ollama_client import ModelError
 from app.reply_text import ReplyError, sanitize_reply
 
 REMOTE_HISTORY_TOKENS = 2500
 REMOTE_REPLY_CHARS = 2400
+REMOTE_YAPPING_CHARS = 12000      # yapping answers are unshaped and can go into detail (app/yapping.py)
 REMOTE_TIMEOUT = 300
+YAPPING_EFFORT = "high"          # yapping turns think harder than the provider's default (medium)
 
 
 @dataclass
@@ -41,6 +44,7 @@ class PreparedSend:
     request: remote_request.OutboundRequest
     needs_review: bool
     app: dict = None                              # {"route": router.Route.to_json()}: what the answer must contain
+    origin: str = "pc"                            # pc or phone: where the request is reviewed (app/phone_api.py)
 
 
 class RemoteChatMixin:
@@ -111,14 +115,16 @@ class RemoteChatMixin:
         return {"provider": spec.id, "model": spec.model, "effort": spec.effort} if spec else {}
 
     # ------------------------------------------------------------------ step 1: route and build the request
-    def prepare_remote(self, text):
+    def prepare_remote(self, text, origin="pc"):
         """Starts a remote-assisted turn. Emits remote_review (the user must approve the preview), or sends
         straight away when this destination and these sources were approved before; remote_failed when the
-        request could not be prepared. The composer text is not touched here."""
+        request could not be prepared. The composer text is not touched here. `origin` "phone": the request is
+        reviewed on the phone, and each event says so in data["origin"]."""
         text = text.strip()
         if not text:
             raise ValueError("empty message")
-        if self.current.settings.feeling is None:
+        yap = self.current.mode == "yapping"
+        if self.current.settings.feeling is None and not yap:
             raise ValueError("choose a feeling before the first reply")
         if self.pending is not None or self.preparing is not None:
             raise RuntimeError("a reply is already being prepared")
@@ -129,43 +135,51 @@ class RemoteChatMixin:
         provider_id = self.session_provider_id()
         sid = cur.id
         contexts = self.selected_contexts()
-        inputs = self._route_inputs(sid)
-        relevant = remote_request.relevant_goals(self.goal_details(self.goals_in_view()), text)
-        every_goal = self.goal_details(goals_repo.list_goals(self.store))
+        if not yap:      # a yapping turn is never routed and sends no goals
+            inputs = self._route_inputs(sid)
+            relevant = remote_request.relevant_goals(self.goal_details(self.goals_in_view()), text)
+            every_goal = self.goal_details(goals_repo.list_goals(self.store))
         history = self._history_for_provider(sid) if sid else []
         turn_id = db.new_id()
         flags = {f for f, hit in (("danger", safety.danger_cue(text)), ("medical", safety.medical_request(text))) if hit}
 
         def work(token):
+            if yap:
+                return router.Route()
             return self._route(text, inputs, token)      # the local model decides what the message needs
 
         def done(r):
             self.preparing = None
             if self.current is not cur:
                 return                                      # the user moved to another session
-            # A change to goals needs every goal the user could mean; otherwise the few that fit the message.
-            goals = every_goal if r.goals else relevant
             ctx = [{"id": c["id"], "name": c["name"], "body": c["body"], "version": c["version"]} for c in contexts]
-            request = remote_request.build(cur.settings, flags, f"T-{turn_id[:12]}", text, ctx, goals, history)
-            request = request.with_app(router.task_text(r))
-            app = {"route": r.to_json()}
+            if yap:
+                request = remote_request.build_yapping(cur.settings, flags, f"T-{turn_id[:12]}", text, ctx, history)
+                app = {"route": r.to_json(), "mode": "yapping"}
+            else:
+                # A change to goals needs every goal the user could mean; otherwise the few that fit the message.
+                goals = every_goal if r.goals else relevant
+                request = remote_request.build(cur.settings, flags, f"T-{turn_id[:12]}", text, ctx, goals, history)
+                request = request.with_app(router.task_text(r))
+                app = {"route": r.to_json()}
             consent = json.loads(self.session()["consent_json"]) if self.session() else {}
             review = remote_request.needs_review(consent, self.destination(provider_id), request.sources())
-            self.prepared = PreparedSend(cur, text, turn_id, provider_id, request, review, app)
+            self.prepared = PreparedSend(cur, text, turn_id, provider_id, request, review, app, origin)
             if review:
-                self.listener(self._event("remote_review", cur.id))
+                self.listener(self._event("remote_review", cur.id, {"origin": origin}))
             else:
                 result = self._commit_remote(self.prepared, request)
-                self.listener(self._event("remote_sent", self.current.id, result))
+                self.listener(self._event("remote_sent", self.current.id, {**result, "origin": origin}))
 
         def failed(exc):
             self.preparing = None
             message = str(exc) if isinstance(exc, ModelError) else "The request could not be prepared."
-            self.listener(self._event("remote_failed", cur.id, {"message": message}))
+            self.listener(self._event("remote_failed", cur.id, {"message": message, "origin": origin}))
 
         def cancelled():
             self.preparing = None
-            self.listener(self._event("remote_failed", cur.id, {"message": "Stopped. Nothing was sent."}))
+            self.listener(self._event("remote_failed", cur.id, {"message": "Stopped. Nothing was sent.",
+                                                                "origin": origin}))
 
         self.preparing = self.jobs.submit(work, done, failed, cancelled)
 
@@ -229,6 +243,10 @@ class RemoteChatMixin:
         turn = conn.execute("SELECT * FROM turns WHERE id = ?", (tid,)).fetchone()
         outbound = json.loads(turn["outbound_text"])
         provider_id = outbound["provider"]
+        yap = (outbound.get("app") or {}).get("mode") == "yapping"
+        # Built at send time from the turn's own settings, so earlier sessions and retries get the current prompt.
+        header = remote_request.header_for("yapping" if yap else "reflection",
+                                           SessionSettings.from_json(turn["settings_json"]))
         state, conversation = s["provider_state"], s["provider_conversation"]
         if state == "blocked":
             raise ValueError("This session's remote conversation can't be continued.")
@@ -249,10 +267,12 @@ class RemoteChatMixin:
                 srepo.set_provider(self.conn_for(sid), sid, provider_id, cid, "creating")
 
         def call(create, cid):
+            # Every remote turn may search the web; a yapping turn is plain conversation with no answer format.
             return adapter.send(conversation_id=cid, create=create, prompt=outbound["request"],
-                                system=remote_request.HEADER, schema=remote_request.REPLY_SCHEMA, cwd=cwd,
+                                system=header, schema=None if yap else remote_request.REPLY_SCHEMA, cwd=cwd,
                                 token=token_box[0], timeout=REMOTE_TIMEOUT,
-                                on_conversation=lambda c: self.jobs.post(remember, c))
+                                on_conversation=lambda c: self.jobs.post(remember, c), web_search=True,
+                                effort=YAPPING_EFFORT if yap else None)
 
         token_box = [None]
 
@@ -282,8 +302,10 @@ class RemoteChatMixin:
             srepo.set_provider(c, sid, provider_id, result.conversation_id, "active")
             r = router.Route.from_json((outbound.get("app") or {}).get("route"))
             try:
-                out = router.split(result.data, r, outbound["labels"], suggestions=True)
-                out.answer = sanitize_reply(out.answer, REMOTE_REPLY_CHARS)
+                # A yapping answer keeps only its text: no suggestions, and no Dot part (it was never routed).
+                out = router.split(result.data, r, outbound["labels"], suggestions=not yap)
+                out.answer = sanitize_reply(yapping.tidy_answer(out.answer) if yap else out.answer,
+                                            REMOTE_YAPPING_CHARS if yap else REMOTE_REPLY_CHARS)
             except (proposals_mod.ProposalError, ReplyError):
                 srepo.set_turn_delivery(c, tid, "unanswered")
                 self.listener(self._event("reply_failed", sid, {"turn_id": tid, "code": "malformed"}))

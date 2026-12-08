@@ -16,6 +16,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { Button } from '@/components/button';
 import { Chip } from '@/components/chip';
 import { FeelingPicker } from '@/components/feeling-picker';
+import { RemoteReview } from '@/components/remote-review';
 import { MaxContentWidth, Radius, Spacing } from '@/constants/theme';
 import { DEPTHS } from '@/data/settings';
 import { useTheme } from '@/hooks/use-theme';
@@ -41,7 +42,7 @@ export function Talk() {
   const theme = useTheme();
   const router = useRouter();
   const store = useReflection();
-  const { activeId, view, planning, sending, error } = store;
+  const { activeId, view, planning, settings: pcSettings, sending, error } = store;
   const settings = useSessionSettings();
   const [draft, setDraft] = useState('');
   const [showOptions, setShowOptions] = useState(false);
@@ -53,9 +54,19 @@ export function Talk() {
   const turns = view?.turns ?? [];
   const busy = sending || !!view?.busy;
   const hasUserText = turns.some((t) => t.role !== 'assistant');
-  const canSend = !!draft.trim() && !!settings.feeling && !busy && !ended && !loading;
+  const yap = settings.mode === 'yapping';
+  const needsFeeling = !yap && !settings.feeling;
+  const remote = view?.remote;
+  const reviewing = !!remote && (remote.state === 'review' || remote.state === 'review_on_pc');
+  const canSend = !!draft.trim() && !needsFeeling && !busy && !ended && !loading && !reviewing;
+  const remoteInfo = pcSettings?.remote;
+  const remoteLabel = remote?.provider || remoteInfo?.provider || 'remote model';
   const help = helpAfter(turns);
   const contexts = planning?.contexts ?? [];
+  const approaches = pcSettings?.approaches ?? [];
+  const approach = approaches.find((a) => a.id === settings.approach);
+  const yapStyles = pcSettings?.yapping_styles ?? [];
+  const yapStyle = yapStyles.find((s) => s.id === settings.style);
 
   const onSend = async () => {
     if (!canSend) return;
@@ -66,7 +77,7 @@ export function Talk() {
 
   const onEnd = () => {
     store.endSession();
-    router.navigate('/summary');
+    if (!yap) router.navigate('/summary'); // closing a yapping session writes nothing to show there
   };
 
   return (
@@ -80,12 +91,14 @@ export function Talk() {
               {view?.session.title ?? (activeId ? 'Loading…' : 'New session')}
             </Text>
             <Text style={[styles.meta, { color: theme.textSecondary }]}>
-              Saved on your PC · Local model · {settings.depth}
+              Saved on your PC · {settings.route === 'remote' ? `Remote: ${remoteLabel}` : 'Local model'} ·{' '}
+              {settings.depth}
+              {yap ? ` · Yapping: ${yapStyle?.label ?? ''}` : approach ? ` · ${approach.label}` : ''}
             </Text>
           </View>
           <Button label="Help" variant="quiet" onPress={() => router.push('/help')} />
           <Button
-            label="End session"
+            label={yap ? 'Close session' : 'End session'}
             variant="secondary"
             disabled={!activeId || !hasUserText || ended || busy}
             onPress={onEnd}
@@ -103,7 +116,27 @@ export function Talk() {
           </Text>
         </Pressable>
         {showOptions ? (
-          <View style={styles.options}>
+          <ScrollView style={styles.optionsScroll} contentContainerStyle={styles.options}>
+            <Text style={[styles.groupLabel, { color: theme.textSecondary }]}>Replies from</Text>
+            <View style={styles.wrapRow}>
+              <Chip
+                label="Local model on your PC"
+                selected={settings.route !== 'remote'}
+                disabled={ended || loading || busy || reviewing}
+                onPress={() => store.setRoute('local')}
+              />
+              <Chip
+                label={`Remote: ${remoteInfo?.provider || 'not set up'}`}
+                selected={settings.route === 'remote'}
+                disabled={ended || loading || busy || reviewing || (!remoteInfo?.available && settings.route !== 'remote')}
+                onPress={() => store.setRoute('remote')}
+              />
+            </View>
+            <Text style={[styles.meta, { color: theme.textSecondary }]}>
+              {remoteInfo && !remoteInfo.available
+                ? remoteInfo.reason
+                : 'Remote: your PC sends the request to the provider. You review it here before the first send, and again whenever it would include something new.'}
+            </Text>
             <Text style={[styles.groupLabel, { color: theme.textSecondary }]}>Depth</Text>
             <View style={styles.wrapRow}>
               {DEPTHS.map((depth) => (
@@ -116,6 +149,50 @@ export function Talk() {
                 />
               ))}
             </View>
+            {yap ? (
+              <>
+                <Text style={[styles.groupLabel, { color: theme.textSecondary }]}>
+                  Yapping style · for your next message
+                </Text>
+                <View style={styles.wrapRow}>
+                  {yapStyles.map((s) => (
+                    <Chip
+                      key={s.id}
+                      label={s.label}
+                      selected={settings.style === s.id}
+                      disabled={ended || loading}
+                      onPress={() => store.setStyle(s.id)}
+                    />
+                  ))}
+                </View>
+                {yapStyle ? (
+                  <Text style={[styles.meta, { color: theme.textSecondary }]}>{yapStyle.description}</Text>
+                ) : null}
+              </>
+            ) : (
+              <>
+                <Text style={[styles.groupLabel, { color: theme.textSecondary }]}>
+                  Reflection approach · for your next message
+                </Text>
+                <View style={styles.wrapRow}>
+                  {approaches.map((a) => (
+                    <Chip
+                      key={a.id}
+                      label={a.label}
+                      selected={settings.approach === a.id}
+                      disabled={ended || loading}
+                      onPress={() => store.setApproach(a.id)}
+                    />
+                  ))}
+                </View>
+                {approach ? (
+                  <Text style={[styles.meta, { color: theme.textSecondary }]}>
+                    {approach.term}. {approach.description} Guided reflection, not therapy; any exercise is
+                    optional.
+                  </Text>
+                ) : null}
+              </>
+            )}
             <Text style={[styles.groupLabel, { color: theme.textSecondary }]}>
               Context ({settings.contextIds.length})
             </Text>
@@ -135,7 +212,7 @@ export function Talk() {
                 />
               ))}
             </View>
-          </View>
+          </ScrollView>
         ) : null}
 
         {/* Transcript */}
@@ -150,21 +227,48 @@ export function Talk() {
           ) : null}
           {!activeId ? (
             <View style={styles.empty}>
-              <Text style={[styles.emptyTitle, { color: theme.text }]}>How are you feeling?</Text>
-              <Text style={[styles.body, { color: theme.textSecondary }]}>
-                Pick a feeling below, then write whatever is on your mind. For example: “I keep
-                putting off my practice sheet.”
+              <Text style={[styles.groupLabel, { color: theme.textSecondary }]}>
+                Mode · fixed once you send the first message
               </Text>
-              <Text style={[styles.meta, { color: theme.textSecondary }]}>
-                Replies come from the model on your PC, and the session is saved there. To continue an
-                earlier session, open it from Sessions.
-              </Text>
+              <View style={styles.wrapRow}>
+                <Chip label="Formal" selected={!yap} onPress={() => store.setMode('formal')} />
+                <Chip label="Yapping" selected={yap} onPress={() => store.setMode('yapping')} />
+              </View>
+              {yap ? (
+                <>
+                  <Text style={[styles.emptyTitle, { color: theme.text }]}>What shall we talk about?</Text>
+                  <Text style={[styles.body, { color: theme.textSecondary }]}>
+                    Pick any educational, political or historical topic and talk it through for fun.
+                    Style: {yapStyle?.label ?? 'Explore'}. {yapStyle?.description ?? ''} Change it under
+                    Session options, and add a context there if you want background.
+                  </Text>
+                  <Text style={[styles.meta, { color: theme.textSecondary }]}>
+                    Replies come from the model on your PC. Closing a yapping session writes nothing to your
+                    contexts or goals.
+                  </Text>
+                </>
+              ) : (
+                <>
+                  <Text style={[styles.emptyTitle, { color: theme.text }]}>How are you feeling?</Text>
+                  <Text style={[styles.body, { color: theme.textSecondary }]}>
+                    Pick a feeling below, then write whatever is on your mind. For example: “I keep
+                    putting off my practice sheet.”
+                  </Text>
+                  <Text style={[styles.meta, { color: theme.textSecondary }]}>
+                    Replies come from the model on your PC, and the session is saved there. To continue an
+                    earlier session, open it from Sessions.
+                  </Text>
+                </>
+              )}
             </View>
           ) : null}
 
           {turns.map((t) => (
             <View key={t.id} style={styles.turn}>
-              <Text style={[styles.speaker, { color: theme.textSecondary }]}>{SPEAKER[t.role]}</Text>
+              <Text style={[styles.speaker, { color: theme.textSecondary }]}>
+                {SPEAKER[t.role]}
+                {t.role === 'assistant' && t.route === 'remote' ? ` · ${remoteLabel}` : ''}
+              </Text>
               {t.role === 'assistant' ? (
                 <Text style={[styles.body, { color: theme.text }]}>{t.text}</Text>
               ) : (
@@ -189,18 +293,48 @@ export function Talk() {
           ))}
 
           {view?.busy && !ended ? (
-            <Text style={[styles.meta, { color: theme.textSecondary }]}>Preparing reply on your PC…</Text>
+            <Text style={[styles.meta, { color: theme.textSecondary }]}>
+              {remote?.state === 'preparing'
+                ? 'Preparing the request on your PC…'
+                : settings.route === 'remote'
+                  ? `Waiting for ${remoteLabel}…`
+                  : 'Preparing reply on your PC…'}
+            </Text>
+          ) : null}
+          {remote?.state === 'review' && remote.request ? (
+            <RemoteReview
+              key={remote.request.text}
+              provider={remote.provider}
+              sections={remote.request.sections}
+              onSend={(remove) => store.approveRemote(remove)}
+              onCancel={async () => {
+                const text = await store.declineRemote();
+                if (text) setDraft(text); // nothing was sent: the words go back to the composer
+              }}
+            />
+          ) : null}
+          {remote?.state === 'review_on_pc' ? (
+            <Text style={[styles.meta, { color: theme.textSecondary }]}>
+              A remote request started on the PC is waiting for review there.
+            </Text>
+          ) : null}
+          {remote?.error && !busy && !reviewing ? (
+            <Text style={[styles.meta, { color: theme.text }]}>Not sent: {remote.error}</Text>
           ) : null}
 
           {ended ? (
             <View style={[styles.notice, { backgroundColor: theme.backgroundElement }]}>
               <Text style={[styles.body, { color: theme.text }]}>
-                {state === 'reviewed'
-                  ? 'This session is saved on your PC. Continue it to keep talking; what was saved stays saved.'
-                  : 'Session ended. Your PC is saving it.'}
+                {yap
+                  ? 'This yapping session is closed. Nothing was written to your contexts or goals. Continue it to keep talking.'
+                  : state === 'reviewed'
+                    ? 'This session is saved on your PC. Continue it to keep talking; what was saved stays saved.'
+                    : 'Session ended. Your PC is saving it.'}
               </Text>
               <View style={styles.wrapRow}>
-                <Button label="Open summary" onPress={() => router.navigate('/summary')} />
+                {yap ? null : (
+                  <Button label="Open summary" onPress={() => router.navigate('/summary')} />
+                )}
                 {state === 'reviewed' ? (
                   <Button label="Continue session" variant="quiet" onPress={store.continueSession} />
                 ) : null}
@@ -216,11 +350,13 @@ export function Talk() {
               {error}
             </Text>
           ) : null}
-          <FeelingPicker
-            value={settings.feeling}
-            disabled={ended || loading}
-            onChange={store.setFeeling}
-          />
+          {yap ? null : (
+            <FeelingPicker
+              value={settings.feeling}
+              disabled={ended || loading}
+              onChange={store.setFeeling}
+            />
+          )}
           <TextInput
             value={draft}
             onChangeText={setDraft}
@@ -236,7 +372,7 @@ export function Talk() {
           />
           <View style={styles.sendRow}>
             <Text style={[styles.meta, styles.flex, { color: theme.textSecondary }]}>
-              {!settings.feeling && draft.trim() ? 'Choose a feeling to send.' : ' '}
+              {needsFeeling && draft.trim() ? 'Choose a feeling to send.' : ' '}
             </Text>
             {view?.busy && !ended ? (
               <Button label="Stop" onPress={store.stop} />
@@ -270,6 +406,7 @@ const styles = StyleSheet.create({
   meta: { fontSize: 14, lineHeight: 20 },
   optionsToggle: { paddingHorizontal: Spacing.three, paddingVertical: Spacing.two },
   optionsLabel: { fontSize: 15, fontWeight: '600' },
+  optionsScroll: { maxHeight: 340, flexGrow: 0 },
   options: { paddingHorizontal: Spacing.three, paddingBottom: Spacing.two, gap: Spacing.two },
   groupLabel: { fontSize: 14, fontWeight: '600' },
   wrapRow: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.two },

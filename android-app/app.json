@@ -1,20 +1,28 @@
 {
   "expo": {
     "name": "Reflection",
-    "slug": "reflection-android-sample",
+    "slug": "reflection",
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/images/reflection-icon.png",
-    "scheme": "reflectionsample",
+    "scheme": "reflection",
     "userInterfaceStyle": "automatic",
     "android": {
+      "package": "app.reflection.phone",
+      "versionCode": 1,
       "adaptiveIcon": {
         "backgroundColor": "#EAF6F6",
         "foregroundImage": "./assets/images/reflection-icon.png",
         "monochromeImage": "./assets/images/reflection-mono.png"
       },
       "predictiveBackGestureEnabled": false,
-      "softwareKeyboardLayoutMode": "resize"
+      "softwareKeyboardLayoutMode": "resize",
+      "allowBackup": false,
+      "blockedPermissions": [
+        "android.permission.READ_EXTERNAL_STORAGE",
+        "android.permission.WRITE_EXTERNAL_STORAGE",
+        "android.permission.SYSTEM_ALERT_WINDOW"
+      ]
     },
     "web": {
       "output": "static",

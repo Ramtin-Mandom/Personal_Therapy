@@ -38,6 +38,7 @@ class SessionSettings:
     feeling: Feeling | None = None
     depth: Depth = Depth.STANDARD
     approach: str = approaches.DEFAULT_ID   # an ID from app.approaches
+    style: str | None = None                # yapping sessions only: an ID from app.yapping
 
     def to_json(self) -> str:
         obj = {
@@ -45,6 +46,8 @@ class SessionSettings:
             "depth": self.depth.value,
             "approach": self.approach,
         }
+        if self.style is not None:
+            obj["style"] = self.style
         return json.dumps(obj)
 
     @classmethod
@@ -57,7 +60,7 @@ class SessionSettings:
             feeling = None
         depth = Depth(obj.get("depth", "standard"))
         approach = approaches.resolve(obj.get("approach")).id
-        return cls(feeling=feeling, depth=depth, approach=approach)
+        return cls(feeling=feeling, depth=depth, approach=approach, style=obj.get("style"))
 
     def replace(self, **changes) -> "SessionSettings":
         return dataclasses.replace(self, **changes)

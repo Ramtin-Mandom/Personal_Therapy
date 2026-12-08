@@ -14,7 +14,7 @@ import sqlite3
 import uuid
 from datetime import datetime, timezone
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 
 class SchemaTooNew(RuntimeError):
@@ -44,7 +44,9 @@ CREATE TABLE IF NOT EXISTS sessions(
     provider_state TEXT NOT NULL DEFAULT 'none',
     context_ids TEXT NOT NULL DEFAULT '[]',
     consent_json TEXT NOT NULL DEFAULT '{}',
-    committed_seq INTEGER NOT NULL DEFAULT 0
+    committed_seq INTEGER NOT NULL DEFAULT 0,
+    mode TEXT NOT NULL DEFAULT 'formal' CHECK(mode IN ('formal', 'yapping')),
+    yap_style TEXT NOT NULL DEFAULT 'explore'
 );
 CREATE TABLE IF NOT EXISTS turns(
     id TEXT PRIMARY KEY,
@@ -279,7 +281,14 @@ def _migrate_4(conn):
     conn.execute(_table_sql("session_commits"))
 
 
-MIGRATIONS = {2: _migrate_2, 3: _migrate_3, 4: _migrate_4}
+def _migrate_5(conn):
+    """Session modes: formal (every earlier session) or yapping, with the yapping style."""
+    conn.execute("ALTER TABLE sessions ADD COLUMN mode TEXT NOT NULL DEFAULT 'formal' "
+                 "CHECK(mode IN ('formal', 'yapping'))")
+    conn.execute("ALTER TABLE sessions ADD COLUMN yap_style TEXT NOT NULL DEFAULT 'explore'")
+
+
+MIGRATIONS = {2: _migrate_2, 3: _migrate_3, 4: _migrate_4, 5: _migrate_5}
 
 
 def connect(path=":memory:"):
