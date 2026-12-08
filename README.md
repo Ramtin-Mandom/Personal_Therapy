@@ -107,7 +107,7 @@ Speech is recognised on this computer by Whisper (faster-whisper), a dedicated s
 
 ## Send to Dot
 
-Dot (`Dot`) is your scheduling assistant in Slack. Ask for it in the middle of a chat, in your own words and alongside anything else you're saying: “I'm wiped out this week, put a rest day on my calendar for Friday”, “remind me to call the dentist tomorrow at 9”, or “send this to Dot: Hello Dot”. You get the normal answer to everything you said, and the message for Dot is sent to your DM with Dot straight away.
+Dot is your scheduling assistant in Slack. Ask for it in the middle of a chat, in your own words and alongside anything else you're saying: “I'm wiped out this week, put a rest day on my calendar for Friday”, “remind me to call the dentist tomorrow at 9”, or “send this to Dot: Hello Dot”. You get the normal answer to everything you said, and the message for Dot is sent to your DM with Dot straight away.
 
 How it works: the local model sees that the message has a request for Dot (step 1 above). The answering model (Claude or Codex in a remote-assisted chat, the local model in a local chat) writes its answer and, separately, the message for Dot, in the user's voice with only what Dot needs: what, when, how long. The app splits the two, shows the answer, and posts exactly the Dot part, as you, to your Slack DM with Dot: never the conversation, contexts, goals or notes. A **Message for Dot** card under the answer shows that text and how the send went. Reflection doesn't read Slack.
 
@@ -128,7 +128,7 @@ If the answer leaves out the message for Dot, your own words that asked for it a
 1. Go to https://api.slack.com/apps → **Create New App** → **From scratch**, name it (for example “Reflection sender”) and pick your workspace.
 2. **OAuth & Permissions** → **User Token Scopes** (not Bot Token Scopes) → add `chat:write`, `im:write` and `users:read`.
 3. **Install to Workspace** (your workspace may need an admin to approve it) and copy the **User OAuth Token**, which starts with `xoxp-`.
-4. In Reflection: Settings → **Send to Dot** → paste the token. Dot's name `Dot` is filled in; if Slack can't find it, paste Dot's member ID instead (Dot's profile → ⋯ → **Copy member ID**). Choose **Check and save**.
+4. In Reflection: Settings → **Send to Dot** → paste the token. The name `Dot` is filled in: replace it with Dot's name as Slack shows it, or paste Dot's member ID instead (Dot's profile → ⋯ → **Copy member ID**). Choose **Check and save**.
 5. The section then shows what was verified: Dot's member ID, your DM's ID (it starts with D), the workspace and the account you'll send as. Sends go to that saved DM ID, so they don't depend on the display name. The token is stored in Windows Credential Manager (as `Reflection:slack-user-token`), never in the app's database, exports or Git; **Remove** deletes it.
 
 **Check it yourself:** in a chat, send “Send this to Dot: Hello Dot”. The answer appears, and under it a **Message for Dot** card shows the text that was sent and **Sent to Dot**. Choose **Open in Slack** (or open your DM with Dot in Slack Desktop) and confirm that one message from you is there, and nowhere else.

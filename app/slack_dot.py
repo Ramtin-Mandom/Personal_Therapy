@@ -22,7 +22,7 @@ import urllib.request
 from dataclasses import asdict, dataclass
 
 API = "https://slack.com/api/"
-DOT_NAME = "Dot"
+DOT_NAME = "Dot"                       # a default only: setup takes the name Slack shows for Dot, or its member ID
 SCOPES_AUTO = ("chat:write", "im:write", "users:read")
 TIMEOUT = 15
 MAX_CHARS = 4000
